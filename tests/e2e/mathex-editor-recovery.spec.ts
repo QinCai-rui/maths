@@ -19,6 +19,7 @@ async function holdEdits(page: Page) {
 
 async function networkSwitch(page: Page) {
   let offline = false;
+  let dropNextQuestionReply = false;
   let closeSocket: (() => Promise<void>) | undefined;
   page.on("framenavigated", (frame) => {
     if (frame === page.mainFrame()) closeSocket = undefined;
@@ -27,7 +28,15 @@ async function networkSwitch(page: Page) {
   await page.routeWebSocket(/\/socket\.io\//, (client) => {
     if (offline) return client.close();
     const server = client.connectToServer();
+    let droppedReply: string | undefined;
     client.onMessage((message) => {
+      if (dropNextQuestionReply && typeof message === "string") {
+        const packet = message.match(/^42\/set-collaboration,(\d+)\["updateQuestion",/);
+        if (packet) {
+          droppedReply = `43/set-collaboration,${packet[1]}[`;
+          dropNextQuestionReply = false;
+        }
+      }
       server.send(message);
       // Engine.IO sends this after completing its upgrade from HTTP polling.
       if (message === "5") {
@@ -36,8 +45,19 @@ async function networkSwitch(page: Page) {
         };
       }
     });
+    server.onMessage((message) => {
+      if (typeof message === "string" && droppedReply && message.startsWith(droppedReply)) {
+        droppedReply = undefined;
+        return;
+      }
+      client.send(message);
+    });
   });
   return {
+    async loseNextQuestionReply() {
+      await expect.poll(() => Boolean(closeSocket)).toBe(true);
+      dropNextQuestionReply = true;
+    },
     async cut() {
       await expect.poll(() => Boolean(closeSocket)).toBe(true);
       offline = true;
@@ -98,6 +118,19 @@ test("two authors can recover unsent live edits without overwriting newer conten
     await author.reload();
     await expect(question(author)).toHaveText(acknowledged);
     await expect(author.getByRole("button", { name: "Review unsynced drafts" })).toBeHidden();
+
+    const acceptedWithoutReply = "How many sides does a square have?";
+    await author.getByRole("button", { name: "Click to edit" }).click();
+    await network.loseNextQuestionReply();
+    await question(author).fill(acceptedWithoutReply);
+    await expect(question(host)).toHaveText(acceptedWithoutReply);
+    await holdEdits(author);
+    await question(author).fill(acknowledged);
+    await expect(author.getByRole("button", { name: "Review unsynced drafts" })).toBeVisible({ timeout: 12_000 });
+    const lostReplyDraft = await reviewDrafts(author);
+    await lostReplyDraft.getByRole("button", { name: "Restore draft" }).click();
+    await expect(question(host)).toHaveText(acknowledged);
+    await lostReplyDraft.getByRole("button", { name: "Close", exact: true }).click();
 
     const reloadDraft = "How many sides does a pentagon have?";
     await author.getByRole("button", { name: "Click to edit" }).click();

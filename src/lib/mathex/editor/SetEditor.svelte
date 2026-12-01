@@ -165,6 +165,10 @@
   const serverQuestions = new SvelteMap<string, string>();
   const sentDrafts = new Map<string, LiveDraft>();
   const liveEditTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const releasedEdits = new Map<
+    string,
+    { transaction: NonNullable<typeof liveTransaction>; done: Promise<void>; resolve: () => void }
+  >();
 
   // ── UI state ──────────────────────────────────────────────────────────────
   let root = $state<HTMLElement | null>(null);
@@ -405,8 +409,13 @@
     const transaction = liveTransaction;
     if (!transaction) return;
     liveTransaction = null;
+    recordLiveTransaction(transaction, acceptedQuestion);
+  }
+
+  function recordLiveTransaction(transaction: NonNullable<typeof liveTransaction>, acceptedQuestion?: string) {
     const after = editorSnapshot();
-    if (acceptedQuestion && transaction.target.type === "question") {
+    if (transaction.target.type === "question") {
+      if (acceptedQuestion === undefined) return;
       const { questionId } = transaction.target;
       const index = after.questions.findIndex(({ id }) => id === questionId);
       if (index < 0) return;
@@ -627,14 +636,16 @@
   }
 
   function joinSession(reconnecting = false) {
-    if (!socket?.connected) return;
+    const client = socket;
+    if (!client?.connected || joining) return;
     const name = displayName.trim();
     if (!sessionToken || !socket || name.length < 1 || name.length > 20) {
       toast.error("Enter a name between 1 and 20 characters");
       return;
     }
     joining = true;
-    socket.timeout(8_000).emit(
+    const connectionId = client.id;
+    client.timeout(8_000).emit(
       "joinSession",
       {
         sessionToken,
@@ -642,8 +653,12 @@
         hostToken: localStorage.getItem(`mathex-collab-host:${sessionToken}`) || undefined
       },
       (error, result) => {
+        if (client.id !== connectionId || !client.connected) return;
         joining = false;
-        if (error) return;
+        if (error) {
+          toast.error("Could not join the live editor. Try again.");
+          return;
+        }
         if (!result.ok) {
           toast.error(result.error);
           return;
@@ -700,11 +715,13 @@
         captureLiveEdits();
         parkLiveDrafts();
         sentDrafts.clear();
+        for (const id of releasedEdits.keys()) finishReleasedEdit(id);
         if (liveTransaction?.target.type === "question") {
           commitLiveTransaction(serverQuestions.get(liveTransaction.target.questionId));
         }
         liveTransaction = null;
         liveReady = false;
+        joining = false;
         historyBusy = false;
         connected = false;
         ownedLocks = {};
@@ -839,10 +856,19 @@
   function receiveLiveValue(section: string, value: string) {
     if (section === "details") lastServerMetadata = value;
     else serverQuestions.set(section, value);
-    const remaining = liveDrafts.filter(
-      (draft) => !(draft.recoverable && draft.section === section && draft.after === value)
-    );
-    if (remaining.length !== liveDrafts.length) setLiveDrafts(remaining);
+    let changed = false;
+    const remaining = liveDrafts.flatMap((draft) => {
+      if (!draft.recoverable || draft.section !== section) return [draft];
+      if (draft.after === value) {
+        changed = true;
+        return [];
+      }
+      // A reported value may be one of our edits whose acknowledgement never arrived.
+      if (!draft.sent?.some((edit) => edit.value === value)) return [draft];
+      changed = true;
+      return [{ ...draft, before: value, sent: undefined }];
+    });
+    if (changed) setLiveDrafts(remaining);
   }
 
   function showServerDetails() {
@@ -866,7 +892,7 @@
         liveDrafts.flatMap((draft) => {
           if (!pending.includes(draft)) return [draft];
           const serverValue = draft.section === "details" ? lastServerMetadata : serverQuestions.get(draft.section);
-          return !sentDrafts.has(draft.section) && serverValue === draft.after ? [] : [{ ...draft, recoverable: true }];
+          return !draft.sent?.length && serverValue === draft.after ? [] : [{ ...draft, recoverable: true }];
         })
       );
     }
@@ -878,7 +904,7 @@
       const draft = pendingDraft(section);
       if (!serverValue || after === (draft?.after ?? serverValue)) return;
       clearLiveEditTimer(section);
-      if (after === serverValue && !sentDrafts.has(section)) {
+      if (after === serverValue && !draft?.sent?.length) {
         if (draft) removeLiveDraft(draft.id);
         return;
       }
@@ -945,15 +971,19 @@
     if (details ? !canEditSet || !!sent : !ownedLocks[section] || sent?.after === draft.after) return;
     const history = details ? draftHistory(draft) : null;
     if (history && !DraftPdfOptions.safeParse(history.desired.pdfOptions).success) return;
-    sentDrafts.set(section, draft);
+    const edit = { id: crypto.randomUUID(), value: draft.after };
+    const dispatched = { ...draft, sent: [...(draft.sent ?? []), edit] };
+    sentDrafts.set(section, dispatched);
+    setLiveDrafts(liveDrafts.map((item) => (item === draft ? dispatched : item)));
     const connectionId = client.id;
     const acknowledge = (error: Error | null, result?: { ok: true } | { ok: false; error: string }) => {
       if (client.id !== connectionId || !client.connected || !liveReady) return;
-      const latest = sentDrafts.get(section) === draft;
+      const latest = sentDrafts.get(section) === dispatched;
       if (latest) sentDrafts.delete(section);
       if (error || !result?.ok) {
         if (!latest) return;
         parkLiveDrafts(section);
+        finishReleasedEdit(section, serverQuestions.get(section));
         if (details) showServerDetails();
         else {
           if (liveTransaction?.target.type === "question" && liveTransaction.target.questionId === section) {
@@ -971,8 +1001,14 @@
       const current = liveDrafts.find(({ id }) => id === draft.id);
       if (current) {
         if (latest && current.after === draft.after) removeLiveDraft(draft.id);
-        else setLiveDrafts(liveDrafts.map((item) => (item === current ? { ...item, before: draft.after } : item)));
+        else {
+          const remaining = current.sent?.slice(current.sent.findIndex(({ id }) => id === edit.id) + 1);
+          setLiveDrafts(
+            liveDrafts.map((item) => (item === current ? { ...item, before: draft.after, sent: remaining } : item))
+          );
+        }
       }
+      if (latest) finishReleasedEdit(section, draft.after);
       if (history) {
         rememberDraftHistory(history, "edit cover and settings");
         if (!liveEditTimers.has(section)) sendLiveEdit(section);
@@ -1065,10 +1101,22 @@
     captureQuestionEdit(questionId);
     sendLiveEdit(questionId);
     if (liveTransaction?.target.type === "question" && liveTransaction.target.questionId === questionId) {
-      commitLiveTransaction();
+      if (sentDrafts.has(questionId)) {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        releasedEdits.set(questionId, { transaction: liveTransaction, done: promise, resolve });
+        liveTransaction = null;
+      } else commitLiveTransaction(serverQuestions.get(questionId));
     }
     socket?.emit("releaseLock", { questionId });
     ownedLocks = { ...ownedLocks, [questionId]: false };
+  }
+
+  function finishReleasedEdit(questionId: string, acceptedQuestion?: string) {
+    const released = releasedEdits.get(questionId);
+    if (!released) return;
+    releasedEdits.delete(questionId);
+    recordLiveTransaction(released.transaction, acceptedQuestion);
+    released.resolve();
   }
 
   function handleOperation(result: { ok: true } | { ok: false; error: string }) {
@@ -1278,17 +1326,25 @@
   }
 
   function undo() {
-    flushHistory();
-    if (sessionToken) finishLiveEdit();
-    const entry = [...undoHistory].reverse().find((candidate) => candidate.status === "applied");
-    if (entry) step(entry, "undo");
+    void stepLatest("undo");
   }
 
   function redo() {
+    void stepLatest("redo");
+  }
+
+  async function stepLatest(direction: "undo" | "redo") {
     flushHistory();
-    if (sessionToken) finishLiveEdit();
-    const entry = undoHistory.find((candidate) => candidate.status === "undone");
-    if (entry) step(entry, "redo");
+    if (sessionToken) {
+      finishLiveEdit();
+      if (releasedEdits.size) await Promise.all([...releasedEdits.values()].map(({ done }) => done));
+      if (!historyAvailable) return;
+    }
+    const entry =
+      direction === "undo"
+        ? [...undoHistory].reverse().find((candidate) => candidate.status === "applied")
+        : undoHistory.find((candidate) => candidate.status === "undone");
+    if (entry) step(entry, direction);
   }
 
   // ── Sharing ───────────────────────────────────────────────────────────────
@@ -1741,6 +1797,9 @@
               {#if sessionStatus === "ended"}<span class="warn">Read only</span>{/if}
             {:else}
               <span class="warn"><WifiOff class="size-3" /> Reconnecting…</span>
+              {#if connected && !joining}
+                <button type="button" class="mx-btn" onclick={() => joinSession(true)}>Retry connection</button>
+              {/if}
             {/if}
             {#if liveDrafts.length}<span class="warn" role="status">Unsynced changes</span>{/if}
           {:else}

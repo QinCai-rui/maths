@@ -9,6 +9,7 @@ const storedDrafts = z.array(
     section: z.union([z.literal("details"), CollaborativeQuestionId]),
     before: z.string(),
     after: z.string(),
+    sent: z.array(z.object({ id: z.string(), value: z.string() })).optional(),
     recoverable: z.boolean()
   })
 );
