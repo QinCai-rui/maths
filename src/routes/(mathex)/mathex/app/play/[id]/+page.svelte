@@ -161,6 +161,7 @@
     solutionOrderMatters: false,
     skippable: true
   });
+  const hasSolutions = $derived(currentQuestion.answerGroups.some((group) => group.length > 0));
   let startingTime: number | null = $state(null);
   let timePassed = $state(0);
   let progressInterval: ReturnType<typeof setInterval> | undefined;
@@ -322,7 +323,7 @@
     chatDraft = "";
   }
   function submitAnswer() {
-    if (submittingAnswer) return;
+    if (submittingAnswer || !hasSolutions) return;
     const value = currentQuestion.requireAllSolutionGroups ? answers : answer;
     if (running || gameState !== "started") return;
     if (
@@ -569,74 +570,81 @@
               <div class="question-content prose prose-slate max-w-none dark:prose-invert">
                 {@html renderMath(currentQuestion.content)}
               </div>
-              <form
-                class="mt-6"
-                onsubmit={(event) => {
-                  event.preventDefault();
-                  submitAnswer();
-                }}
-              >
-                <div>
-                  {#if currentQuestion.requireAllSolutionGroups}
-                    {@const hasMultipleParts = currentQuestion.answerGroups.length > 1}
-                    {@const sharedAnswerTypes =
-                      hasMultipleParts && !currentQuestion.solutionOrderMatters
-                        ? [...new Set(currentQuestion.answerGroups.flat())]
-                        : null}
-                    <div
-                      class="grid gap-4"
-                      role={hasMultipleParts ? "group" : undefined}
-                      aria-label={hasMultipleParts ? "Answer parts" : undefined}
-                      aria-describedby={hasMultipleParts ? "answer-part-order" : undefined}
-                    >
-                      {#if hasMultipleParts}
-                        <p id="answer-part-order" class="text-sm font-medium">
-                          {currentQuestion.solutionOrderMatters
-                            ? "Answer the parts in the order given"
-                            : "Answer the parts in any order"}
-                        </p>
-                      {/if}
-                      {#each currentQuestion.answerGroups as answerGroup, index}
-                        {@const inputTypes = sharedAnswerTypes ?? answerGroup}
-                        {@const useTextInput = sharedAnswerTypes
-                          ? sharedAnswerTypes.includes("text")
-                          : answerGroup.length === 1 && answerGroup[0] === "text"}
-                        <div class="grid gap-1.5">
-                          <Label for={`answer-${index}`}>Answer {index + 1}</Label>
-                          {#if inputTypes.length === 1 && inputTypes[0] === "number"}
-                            <NumberAnswer id={`answer-${index}`} bind:answer={answers[index]} />
-                          {:else if useTextInput}
-                            <TextAnswer id={`answer-${index}`} bind:answer={answers[index]} />
-                          {:else}
-                            <ExpressionAnswer id={`answer-${index}`} bind:answer={answers[index]} />
-                          {/if}
-                        </div>
-                      {/each}
-                    </div>
-                  {:else}
-                    <Label for="answer-single" class="sr-only">Your answer</Label>
-                    {#if currentQuestion.answerGroups[0]?.length === 1 && currentQuestion.answerGroups[0][0] === "number"}
-                      <NumberAnswer id="answer-single" bind:answer />
-                    {:else if currentQuestion.answerGroups[0]?.length === 1 && currentQuestion.answerGroups[0][0] === "text"}
-                      <TextAnswer id="answer-single" bind:answer />
-                    {:else if currentQuestion.answerGroups[0]?.length === 1 && currentQuestion.answerGroups[0][0] === "expression"}
-                      <ExpressionAnswer id="answer-single" bind:answer />
-                    {:else}
-                      <ExpressionAnswer id="answer-single" bind:answer />
-                    {/if}
-                  {/if}
-                </div>
-                <Button
-                  type="submit"
-                  class="mt-4 w-full"
-                  size="lg"
-                  disabled={submittingAnswer ||
-                    (currentQuestion.requireAllSolutionGroups
-                      ? answers.some((value) => value === null || value === "")
-                      : answer === null || answer === "")}>{submittingAnswer ? "Submitting…" : "Lock in answer"}</Button
+              {#if !hasSolutions}
+                <p class="mt-6 text-sm text-muted-foreground" role="status">
+                  This question has no accepted answers. Skip it to continue without earning a point.
+                </p>
+              {:else}
+                <form
+                  class="mt-6"
+                  onsubmit={(event) => {
+                    event.preventDefault();
+                    submitAnswer();
+                  }}
                 >
-              </form>
-              {#if currentQuestion.skippable}
+                  <div>
+                    {#if currentQuestion.requireAllSolutionGroups}
+                      {@const hasMultipleParts = currentQuestion.answerGroups.length > 1}
+                      {@const sharedAnswerTypes =
+                        hasMultipleParts && !currentQuestion.solutionOrderMatters
+                          ? [...new Set(currentQuestion.answerGroups.flat())]
+                          : null}
+                      <div
+                        class="grid gap-4"
+                        role={hasMultipleParts ? "group" : undefined}
+                        aria-label={hasMultipleParts ? "Answer parts" : undefined}
+                        aria-describedby={hasMultipleParts ? "answer-part-order" : undefined}
+                      >
+                        {#if hasMultipleParts}
+                          <p id="answer-part-order" class="text-sm font-medium">
+                            {currentQuestion.solutionOrderMatters
+                              ? "Answer the parts in the order given"
+                              : "Answer the parts in any order"}
+                          </p>
+                        {/if}
+                        {#each currentQuestion.answerGroups as answerGroup, index}
+                          {@const inputTypes = sharedAnswerTypes ?? answerGroup}
+                          {@const useTextInput = sharedAnswerTypes
+                            ? sharedAnswerTypes.includes("text")
+                            : answerGroup.length === 1 && answerGroup[0] === "text"}
+                          <div class="grid gap-1.5">
+                            <Label for={`answer-${index}`}>Answer {index + 1}</Label>
+                            {#if inputTypes.length === 1 && inputTypes[0] === "number"}
+                              <NumberAnswer id={`answer-${index}`} bind:answer={answers[index]} />
+                            {:else if useTextInput}
+                              <TextAnswer id={`answer-${index}`} bind:answer={answers[index]} />
+                            {:else}
+                              <ExpressionAnswer id={`answer-${index}`} bind:answer={answers[index]} />
+                            {/if}
+                          </div>
+                        {/each}
+                      </div>
+                    {:else}
+                      <Label for="answer-single" class="sr-only">Your answer</Label>
+                      {#if currentQuestion.answerGroups[0]?.length === 1 && currentQuestion.answerGroups[0][0] === "number"}
+                        <NumberAnswer id="answer-single" bind:answer />
+                      {:else if currentQuestion.answerGroups[0]?.length === 1 && currentQuestion.answerGroups[0][0] === "text"}
+                        <TextAnswer id="answer-single" bind:answer />
+                      {:else if currentQuestion.answerGroups[0]?.length === 1 && currentQuestion.answerGroups[0][0] === "expression"}
+                        <ExpressionAnswer id="answer-single" bind:answer />
+                      {:else}
+                        <ExpressionAnswer id="answer-single" bind:answer />
+                      {/if}
+                    {/if}
+                  </div>
+                  <Button
+                    type="submit"
+                    class="mt-4 w-full"
+                    size="lg"
+                    disabled={submittingAnswer ||
+                      (currentQuestion.requireAllSolutionGroups
+                        ? answers.some((value) => value === null || value === "")
+                        : answer === null || answer === "")}
+                    >{submittingAnswer ? "Submitting…" : "Lock in answer"}</Button
+                  >
+                </form>
+              {/if}
+              {#if currentQuestion.skippable || !hasSolutions}
                 <Button variant="outline" class="mt-2 w-full gap-2" size="lg" onclick={confirmSkip}>
                   <CircleMinus class="h-4 w-4" /> Skip question
                 </Button>

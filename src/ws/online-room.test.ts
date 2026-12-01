@@ -14,12 +14,20 @@ import type { LeaderboardEntry } from "../lib/mathex/schemas";
 
 const question = {
   contents: "2 + 2",
-  solutions: [{ type: "number", value: 4, group: 0 }],
+  solutions: [{ type: "number" as const, value: 4, group: 0 }],
   allowEquivalent: true,
   answerComment: "",
   requireAllSolutionGroups: false,
   solutionOrderMatters: false,
   skippable: true
+};
+const legacyRoomId = "000001";
+const legacyQuestion = {
+  ...question,
+  contents: "A question without an answer key",
+  solutions: [],
+  requireAllSolutionGroups: true,
+  skippable: false
 };
 const sockets: Socket[] = [];
 let server: Server;
@@ -170,6 +178,21 @@ async function stopRealtime() {
 beforeAll(async () => {
   databasePath = joinPath(mkdtempSync(joinPath(tmpdir(), "maths-room-tests-")), "rooms.sqlite");
   process.env.MATHEX_DB_PATH = databasePath;
+  new RoomStore(databasePath).save({
+    id: legacyRoomId,
+    name: "Legacy room",
+    questions: [legacyQuestion, question],
+    runToken: "legacy-test-token",
+    state: "started",
+    runningTimeMs: 1000,
+    visibilityTracking: false,
+    players: new Map(),
+    logs: [],
+    settings: DEFAULT_ROOM_SETTINGS,
+    endsAt: null,
+    startedAt: Date.now(),
+    chat: []
+  });
   await startRealtime();
 });
 afterAll(async () => {
@@ -179,6 +202,43 @@ afterAll(async () => {
 });
 
 describe("online rooms through real sockets", () => {
+  test("cannot create a room with a question that has no solutions", async () => {
+    const creator = await connect("/rooms");
+    for (const requireAllSolutionGroups of [false, true]) {
+      const invalid = event<string>(creator, "error");
+      const questions = [question, { ...question, solutions: [], requireAllSolutionGroups }];
+      creator.emit("newRoom", "Incomplete set", questions, 1000, false);
+      expect(await invalid).toContain("Question 2 has no solutions");
+    }
+
+    const destination = event<string>(creator, "goto");
+    creator.emit("newRoom", "Complete set", [question, question], 1000, false);
+    expect(await destination).toContain("/mathex/app/manage?id=");
+  });
+
+  test("a restored question with no solutions can be skipped without a point", async () => {
+    const player = await connect(`/room-${legacyRoomId}`);
+    const firstQuestion = event<string>(player, "newQuestion");
+    player.emit("join", "Legacy player", "legacy-player");
+    expect(await firstQuestion).toBe(legacyQuestion.contents);
+
+    const result = event<boolean>(player, "answerResult");
+    const settled = event(player, "stopRunning");
+    player.emit("answer", []);
+    expect(await result).toBe(false);
+    await settled;
+
+    const nextQuestion = event(player, "newQuestion");
+    player.emit("skip", 1);
+    expect(await nextQuestion).toBe(question.contents);
+    expect(new RoomStore(databasePath).loadRooms().get(legacyRoomId)!.players.get("legacy-player")).toMatchObject({
+      currentQuestion: 2,
+      questionsCompleted: 1,
+      correctCount: 0,
+      skips: 1
+    });
+  });
+
   test("late joining is denied but a saved player can reconnect", async () => {
     const { host, id } = await createRoom({ allowLateJoin: false });
     const alice = await join(id);
