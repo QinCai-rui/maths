@@ -6,7 +6,7 @@ import { join as joinPath } from "node:path";
 import { Database } from "bun:sqlite";
 import { io, type Socket } from "socket.io-client";
 import { createWSServer } from "./index.server";
-import { DEFAULT_ROOM_SETTINGS, type RoomSettings } from "../lib/mathex/schemas";
+import { DEFAULT_ROOM_SETTINGS, type LeaderboardEntry, type RoomSettings } from "../lib/mathex/schemas";
 import { RoomStore } from "../lib/mathex/rooms.server";
 
 const question = {
@@ -340,6 +340,51 @@ describe("online rooms through real sockets", () => {
     await change(host, { showLeaderboard: true });
     expect(await snapshot).toHaveLength(1);
   });
+  test("a finisher sees an active opponent until the host ends the round", async () => {
+    const { host, id } = await createRoom({}, [question, question]);
+    const alice = await join(id);
+    const lobbyStandings = eventWhere<LeaderboardEntry[]>(alice, "leaderboard", (entries) => entries.length === 2);
+    const bob = await join(id, "Bob", "private-bob");
+    const bobEntry = (entries: LeaderboardEntry[]) => entries.find((entry) => entry.name === "Bob");
+    expect(bobEntry(await lobbyStandings)).toMatchObject({ hasStarted: false, correctCount: 0, totalMs: null });
+
+    const startedStandings = event<LeaderboardEntry[]>(alice, "leaderboard");
+    await start(host, alice);
+    expect(bobEntry(await startedStandings)).toMatchObject({ hasStarted: true, correctCount: 0, totalMs: null });
+
+    const aliceReady = event(alice, "stopRunning");
+    const bobReady = event(bob, "stopRunning");
+    alice.emit("answer", 4);
+    bob.emit("answer", 4);
+    await Promise.all([aliceReady, bobReady]);
+
+    const aliceFinished = event(alice, "gameFinish");
+    const partialStandings = eventWhere<LeaderboardEntry[]>(alice, "leaderboard", (entries) =>
+      entries.some((entry) => entry.name === "Alice" && entry.totalMs !== null)
+    );
+    alice.emit("answer", 4);
+    await aliceFinished;
+    const partial = await partialStandings;
+    const aliceTime = partial.find((entry) => entry.name === "Alice")?.totalMs;
+    expect(aliceTime).toEqual(expect.any(Number));
+    const activeBob = bobEntry(partial);
+    expect(activeBob).toMatchObject({
+      playerId: expect.stringMatching(/^[0-9a-f]{64}$/),
+      hasStarted: true,
+      totalMs: null,
+      correctCount: 1
+    });
+    expect(activeBob).not.toHaveProperty("startingTime");
+    expect(activeBob).not.toHaveProperty("finishingTime");
+
+    const finalStandings = eventWhere<LeaderboardEntry[]>(alice, "leaderboard", (entries) =>
+      entries.some((entry) => entry.name === "Bob" && entry.totalMs !== null)
+    );
+    host.emit("finish");
+    const final = await finalStandings;
+    expect(bobEntry(final)).toMatchObject({ hasStarted: true, correctCount: 1, totalMs: expect.any(Number) });
+    expect(final.find((entry) => entry.name === "Alice")?.totalMs).toBe(aliceTime);
+  }, 10000);
   test("completing all answers automatically ends the room", async () => {
     const { host, id } = await createRoom({ endOnPerfectScore: true });
     const alice = await join(id);

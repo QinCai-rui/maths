@@ -68,6 +68,7 @@ export function buildLeaderboard(room: Room): LeaderboardEntry[] {
     rank: index + 1,
     playerId: player.playerId!,
     name: player.name || "Unknown",
+    hasStarted: player.startingTime !== null,
     totalMs:
       player.finishingTime !== null && player.startingTime !== null ? player.finishingTime - player.startingTime : null,
     questionsCompleted: player.questionsCompleted,

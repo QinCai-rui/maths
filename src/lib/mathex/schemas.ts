@@ -84,6 +84,7 @@ export interface LeaderboardEntry {
   rank: number;
   playerId: string;
   name: string;
+  hasStarted: boolean;
   totalMs: number | null;
   questionsCompleted: number;
   totalQuestions: number;
