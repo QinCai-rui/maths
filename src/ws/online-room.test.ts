@@ -179,7 +179,7 @@ describe("online rooms through real sockets", () => {
     const zora = await join(id, "Zora", "zora");
     await start(host, zora);
     const nextQuestion = event(zora, "newQuestion");
-    zora.emit("skip");
+    zora.emit("skip", 1);
     await nextQuestion;
 
     const finished = event(zora, "gameFinish");
