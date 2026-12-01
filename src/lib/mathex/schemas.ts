@@ -208,6 +208,12 @@ export const QuestionSet = z.object({
     .default({ questionTextSize: 11, answerTextSize: 11, imageHeight: 30, slipHeight: 49.5, cutMargin: 50 })
 });
 
+export function missingRoomSolutionError(questions: readonly z.infer<typeof Question>[]): string | null {
+  const index = questions.findIndex(({ solutions }) => solutions.length === 0);
+  if (index === -1) return null;
+  return `Question ${index + 1} has no solutions. Add at least one answer before creating an online room.`;
+}
+
 export type RoomState = "lobby" | "started" | "finished";
 
 export interface RoomSettings {

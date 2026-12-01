@@ -103,6 +103,53 @@ test("set editor renders math and exports both print PDFs", async ({ page }) => 
   }
 });
 
+test("a set with no solutions for a question can be exported but cannot create an online room", async ({ page }) => {
+  const draft = {
+    name: "Incomplete set",
+    questions: [questions[0], { ...questions[1], solutions: [], requireAllSolutionGroups: true }]
+  };
+  await page.addInitScript((draft) => {
+    if (location.pathname.endsWith("/editor")) localStorage.setItem("mathex-draft", JSON.stringify(draft));
+  }, draft);
+  await visit(page, "/mathex/app/create/editor");
+  await expect(page.getByRole("textbox", { name: "Set title", exact: true })).toHaveValue(draft.name);
+
+  const files = page.getByRole("button", { name: "Files", exact: true });
+  await files.click();
+  await page.getByRole("menuitem", { name: "Use in a room", exact: true }).click();
+  await expect(page.getByText(/^Question 2 has no solutions\./)).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem("mathex-room-set"))).toBeNull();
+
+  for (const name of ["Question slips PDF", "Answer key PDF"]) {
+    await files.click();
+    const pdf = page.waitForEvent("download");
+    await page.getByRole("menuitem", { name, exact: true }).click();
+    expect((await pdf).suggestedFilename()).toMatch(/\.pdf$/);
+  }
+
+  await files.click();
+  const json = page.waitForEvent("download");
+  await page.getByRole("menuitem", { name: "Download as JSON", exact: true }).click();
+  const backup = await json;
+  const buffer = await readFile(await backup.path());
+  expect(JSON.parse(buffer.toString()).questions[1].solutions).toEqual([]);
+
+  await page.evaluate((question) => {
+    localStorage.setItem("mathex-room-set", JSON.stringify([{ ...question, solutions: [] }]));
+  }, questions[0]);
+  await visit(page, "/mathex/app/create");
+  const createRoom = page.getByRole("button", { name: "Create room", exact: true });
+  await page.getByRole("textbox", { name: "Room name" }).fill("Incomplete competition");
+  await expect(page.getByText(/^Question 1 has no solutions\./)).toBeVisible();
+  await expect(createRoom).toBeDisabled();
+
+  const chooser = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Click or drag a JSON file" }).click();
+  await (await chooser).setFiles({ name: backup.suggestedFilename(), mimeType: "application/json", buffer });
+  await expect(page.getByText(/^Question 2 has no solutions\./)).toBeVisible();
+  await expect(createRoom).toBeDisabled();
+});
+
 for (const theme of ["light", "dark"] as const) {
   test(`host and player complete a real Mathex round in ${theme}`, async ({
     page: host,

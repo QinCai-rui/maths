@@ -59,6 +59,7 @@ function hasCompleteMatching(answers: (string | number)[], groups: Solution[][],
 }
 
 export function checkSolution(guess: string | number | (string | number)[], question: QuestionValue) {
+  if (question.solutions.length === 0) return false;
   if (!question.requireAllSolutionGroups) {
     const answer = Array.isArray(guess) ? guess[0] : guess;
     return question.solutions.some((solution) => matchesSolution(answer, solution, question));

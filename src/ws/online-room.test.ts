@@ -145,6 +145,20 @@ afterAll(async () => {
 });
 
 describe("online rooms through real sockets", () => {
+  test("cannot create a room with a question that has no solutions", async () => {
+    const creator = await connect("/rooms");
+    for (const requireAllSolutionGroups of [false, true]) {
+      const invalid = event<string>(creator, "error");
+      const questions = [question, { ...question, solutions: [], requireAllSolutionGroups }];
+      creator.emit("newRoom", "Incomplete set", questions, 1000, false);
+      expect(await invalid).toContain("Question 2 has no solutions");
+    }
+
+    const destination = event<string>(creator, "goto");
+    creator.emit("newRoom", "Complete set", [question, question], 1000, false);
+    expect(await destination).toContain("/mathex/app/manage?id=");
+  });
+
   test("late joining is denied but a saved player can reconnect", async () => {
     const { host, id } = await createRoom({ allowLateJoin: false });
     const alice = await join(id);

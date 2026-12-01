@@ -15,6 +15,7 @@
   import ShieldCheck from "@lucide/svelte/icons/shield-check";
 
   import {
+    missingRoomSolutionError,
     Question,
     RoomName,
     type RoomCreateServerToClientEvents,
@@ -34,11 +35,11 @@
     toast.error(message);
   });
   const ROOM_SET_KEY = "mathex-room-set";
+  type QuestionValue = z.infer<typeof Question>;
 
   let file: File | undefined = $state(undefined);
-  let fileValid = $state(false);
-  let questionCount = $state(0);
-  let editorSet: z.infer<typeof Question>[] | undefined = $state(undefined);
+  let parsedFile = $state.raw<{ file: File; questions: QuestionValue[] | null }>();
+  let editorSet = $state.raw<QuestionValue[]>();
   let useEditorSet = $state(false);
   let roomName = $state("");
   let creating = $state(false);
@@ -53,27 +54,15 @@
   }
 
   $effect(() => {
-    if (!file) {
-      fileValid = false;
-      questionCount = 0;
-      return;
-    }
-    (async () => {
+    const selectedFile = file;
+    if (!selectedFile) return;
+    void (async () => {
+      let questions: QuestionValue[] | null = null;
       try {
-        const text = await file!.text();
-        const parsed = JSON.parse(text);
-        const result = parseQuestions(parsed);
-        if (!result.success) {
-          fileValid = false;
-          questionCount = 0;
-          return;
-        }
-        fileValid = true;
-        questionCount = result.data.length;
-      } catch {
-        fileValid = false;
-        questionCount = 0;
-      }
+        const result = parseQuestions(JSON.parse(await selectedFile.text()));
+        if (result.success) questions = result.data;
+      } catch {}
+      if (file === selectedFile) parsedFile = { file: selectedFile, questions };
     })();
   });
 
@@ -97,8 +86,16 @@
     roomNameValid = result.success;
   });
 
+  const fileQuestions = $derived(parsedFile && parsedFile.file === file ? parsedFile.questions : undefined);
+  const fileError = $derived(
+    fileQuestions ? missingRoomSolutionError(fileQuestions) : fileQuestions === null ? "Invalid format" : null
+  );
+  const editorSetError = $derived(editorSet ? missingRoomSolutionError(editorSet) : null);
+  const selectedQuestions = $derived(useEditorSet ? editorSet : fileQuestions);
+  const selectedSetError = $derived(useEditorSet ? editorSetError : fileError);
   const canCreate = $derived(
-    (fileValid || (useEditorSet && editorSet !== undefined)) &&
+    !!selectedQuestions &&
+      !selectedSetError &&
       roomNameValid &&
       roomName.length >= 3 &&
       Number.isFinite(runningTime) &&
@@ -118,22 +115,18 @@
     }
   }
 
-  async function createRoom() {
-    if (!fileValid && (!useEditorSet || !editorSet)) {
-      toast.error("Upload a valid question set file");
+  function createRoom() {
+    if (!selectedQuestions || selectedSetError) {
+      toast.error(selectedSetError ?? "Upload a valid question set file");
       return;
     }
-    let roomNameResult = await RoomName.safeParseAsync(roomName);
+    const roomNameResult = RoomName.safeParse(roomName);
     if (!roomNameResult.success) {
       for (const issue of roomNameResult.error.issues) toast.error(issue.message);
       return;
     }
     creating = true;
     try {
-      const parsed = useEditorSet && editorSet ? editorSet : JSON.parse(await file!.text());
-      const result = parseQuestions(parsed);
-      if (!result.success) throw new Error("Invalid question set");
-      const set = result.data;
       socket.once("goto", (path) => {
         socket.disconnect();
         goto(path);
@@ -141,7 +134,7 @@
       socket.emit(
         "newRoom",
         roomNameResult.data,
-        set,
+        selectedQuestions,
         Math.min(60, Math.max(1, Math.round(runningTime))) * 1000,
         visibilityTracking,
         settings
@@ -223,14 +216,18 @@
                     {editorSet.length} question{editorSet.length === 1 ? "" : "s"}
                   </span>
                 </button>
+                {#if editorSetError}
+                  <p class="text-xs text-destructive" role="status">{editorSetError}</p>
+                {/if}
               {/if}
               <button
                 class="flex w-full flex-col items-center gap-2 border-2 border-dashed p-6 text-center transition-colors {dragOver
                   ? 'border-primary bg-primary/5'
-                  : 'border-border hover:border-primary/50'} {file && !fileValid ? 'border-destructive' : ''} {file &&
+                  : 'border-border hover:border-primary/50'} {fileError ? 'border-destructive' : ''} {file &&
                 !useEditorSet
                   ? 'border-primary bg-primary/5'
                   : ''}"
+                aria-describedby={fileError ? "question-file-error" : undefined}
                 onclick={() => {
                   const input = document.createElement("input");
                   input.type = "file";
@@ -246,12 +243,10 @@
                 {#if file}
                   <FileJson class="h-8 w-8 text-primary" />
                   <span class="text-sm font-medium">{file.name}</span>
-                  {#if fileValid}
+                  {#if fileQuestions && !fileError}
                     <span class="text-xs text-emerald-600 dark:text-emerald-400">
-                      {questionCount} question{questionCount === 1 ? "" : "s"}
+                      {fileQuestions.length} question{fileQuestions.length === 1 ? "" : "s"}
                     </span>
-                  {:else}
-                    <span class="text-xs text-destructive">Invalid format</span>
                   {/if}
                 {:else}
                   <Upload class="h-8 w-8 text-muted-foreground" />
@@ -260,6 +255,7 @@
                   </span>
                 {/if}
               </button>
+              <p id="question-file-error" class="text-xs text-destructive" role="status">{fileError ?? ""}</p>
             </div>
 
             <div class="space-y-2">

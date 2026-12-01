@@ -9,7 +9,7 @@
   import { onMount, tick } from "svelte";
   import { toast } from "svelte-sonner";
   import { copyText } from "#lib/utils.js";
-  import { QuestionSet } from "#lib/mathex/schemas.js";
+  import { missingRoomSolutionError, QuestionSet } from "#lib/mathex/schemas.js";
   import { pdfOptionIssues, questionIssues } from "#lib/mathex/set-issues.js";
   import type {
     CollaborativeQuestionValue,
@@ -1227,6 +1227,11 @@
   async function useInRoom() {
     const set = await validatedSet("use it in a room");
     if (!set) return;
+    const error = missingRoomSolutionError(set.questions);
+    if (error) {
+      toast.error(error, { action: { label: "Open checks", onClick: () => openChecks() } });
+      return;
+    }
     localStorage.setItem(ROOM_SET_KEY, JSON.stringify(set));
     const opened = window.open("/mathex/app/create", "_blank");
     if (opened) opened.opener = null;
@@ -2259,7 +2264,9 @@
   {#if issueTotal === 0 && unloadedCount === 0}
     <p class="mx-modal-text">All {questions.length} questions have text and valid answers.</p>
   {:else if allIssues.length}
-    <p class="mx-modal-text">Red items block export. Amber items are warnings.</p>
+    <p class="mx-modal-text">
+      Red items block export. Amber items are warnings. Questions with no solutions also block online room creation.
+    </p>
     <div class="mx-check-list">
       {#each allIssues as entry (entry.id)}
         <button

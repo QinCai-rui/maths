@@ -21,6 +21,7 @@ import {
   type Room,
   type LogEntry,
   type SolutionType,
+  missingRoomSolutionError,
   RoomName,
   Question
 } from "../lib/mathex/schemas";
@@ -96,6 +97,11 @@ export const createWSServer = (base: ServerInstance) => {
       }
       const roomName = parsedName.data;
       const roomQuestions = parsedQuestions.data;
+      const error = missingRoomSolutionError(roomQuestions);
+      if (error) {
+        socket.emit("error", error);
+        return;
+      }
       const clampedTime = Number.isFinite(runningTimeMs) ? Math.min(Math.max(runningTimeMs, 1000), 60000) : 16000;
 
       let roomId = "";
