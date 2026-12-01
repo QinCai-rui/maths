@@ -8,11 +8,12 @@
   let { data }: Props = $props();
 
   const facts = $derived(getNumberFacts(data.n));
+  const isZero = $derived(data.n === 0);
   const properties = $derived([
     { label: "Even or odd", value: facts.isEven ? "Even" : "Odd" },
     { label: "Prime number", value: facts.isPrime ? "Yes" : "No" },
     { label: "Prime factorisation", value: facts.primeFactorisation },
-    { label: "Factors", value: facts.factors.join(", ") },
+    { label: "Factors", value: isZero ? "Every positive integer" : facts.factors.join(", ") },
     { label: "Triangular number", value: facts.isTriangular ? "Yes" : "No" },
     { label: "Perfect square", value: facts.isSquare ? "Yes" : "No" },
     { label: "Perfect cube", value: facts.isCube ? "Yes" : "No" },
@@ -20,7 +21,10 @@
     { label: "Perfect number", value: facts.isPerfect ? "Yes" : "No" },
     { label: "Palindrome", value: facts.isPalindrome ? "Yes" : "No" },
     { label: "Happy number", value: facts.isHappy ? "Yes" : "No" },
-    { label: "Collatz steps to 1", value: facts.collatzSteps === null ? "More than 1,500" : `${facts.collatzSteps}` }
+    {
+      label: "Collatz steps to 1",
+      value: isZero ? "Never reaches 1" : facts.collatzSteps === null ? "More than 1,500" : `${facts.collatzSteps}`
+    }
   ]);
 </script>
 

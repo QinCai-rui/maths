@@ -42,7 +42,7 @@ export interface RoomServerToClientEvents {
 export interface RoomClientToServerEvents {
   join: (name: string, playerId: string) => void;
   answer: (value: string | number | (string | number)[]) => void;
-  skip: () => void;
+  skip: (expectedQuestion: number) => void;
   visibilityChange: (hidden: boolean) => void;
   sendChat: (text: string) => void;
 }
@@ -90,6 +90,8 @@ export interface LeaderboardEntry {
   visibilityFlags: number;
   skips: number;
   correctCount: number;
+  /** Milliseconds from the round start to the most recent correct answer. */
+  scoreReachedMs: number | null;
 }
 
 export interface RoomCreateClientToServerEvents {
