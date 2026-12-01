@@ -1,5 +1,32 @@
 import { test, expect, visit, checkAccessibility } from "./fixtures";
 
+test("Number facts shows factors, prime factorisation and Collatz results for 0, 1 and 28", async ({ page }) => {
+  await visit(page, "/utilities/number");
+
+  const lookups = [
+    { number: "0", factors: "Every positive integer", prime: "No prime factorisation", collatz: "Never reaches 1" },
+    { number: "1", factors: "1", prime: "No prime factors (empty product = 1)", collatz: "0" },
+    { number: "28", factors: "1, 2, 4, 7, 14, 28", prime: "2^2 × 7", collatz: "18" }
+  ];
+
+  for (const { number, factors, prime, collatz } of lookups) {
+    await page.getByRole("textbox", { name: "Whole number" }).fill(number);
+    await page.getByRole("button", { name: "Show facts" }).click();
+
+    const rows = [
+      { label: "Factors", value: factors },
+      { label: "Prime factorisation", value: prime },
+      { label: "Collatz steps to 1", value: collatz }
+    ];
+    for (const { label, value } of rows) {
+      const row = page.locator("dl > div").filter({ has: page.getByRole("heading", { name: label, exact: true }) });
+      await expect(row.locator("dd")).toHaveText(value);
+    }
+
+    await page.getByRole("link", { name: "Look up another number" }).click();
+  }
+});
+
 test("Basic Facts can be started and answered using the keyboard", async ({ page }) => {
   await visit(page, "/tools/basic-facts");
   await page.getByRole("button", { name: "Start round" }).press("Enter");
