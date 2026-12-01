@@ -5,7 +5,8 @@
     downloadSetJson,
     MATHEX_DRAFT_KEY,
     parseQuestionSet,
-    questionSetDifferences
+    questionSetDifferences,
+    withMathexDraftLock
   } from "#lib/mathex/set-draft.js";
   import type {
     SetShareClientToServerEvents,
@@ -21,27 +22,102 @@
   let status: "loading" | "error" | "conflict" | "imported" | "same" = $state("loading");
   let error = $state("");
   let differences: string[] = $state([]);
-  let localRaw: unknown = null;
+  let reviewedDraft = $state<string | null>(null);
+  let reviewedValue: unknown;
+  let notice = $state("");
+  let replacing = $state(false);
+  let disposed = false;
 
-  function saveSharedSet() {
-    if (!share) return;
+  function reviewDraft(raw: string | null, set: SharedSet["set"]) {
+    reviewedDraft = raw;
+    if (!raw) {
+      differences = ["No draft is currently saved in this browser"];
+      return "empty";
+    }
     try {
-      localStorage.setItem(MATHEX_DRAFT_KEY, JSON.stringify(share.set));
-      status = "imported";
+      reviewedValue = JSON.parse(raw);
     } catch {
-      error =
-        "This browser could not save the shared set. Your existing draft has not changed. Free some browser storage and open this link again.";
-      status = "error";
+      reviewedValue = raw;
+      differences = ["Your draft is not valid JSON, so it cannot be compared"];
+      return "conflict";
+    }
+    const local = parseQuestionSet(reviewedValue);
+    if (!local.success) {
+      differences = local.error.issues.map(
+        (issue) => `Your draft, ${issue.path.join(".") || "root"}: ${issue.message}`
+      );
+      return "conflict";
+    }
+    differences = questionSetDifferences(local.data, set);
+    if (!local.data.questions.length && !local.data.name && !local.data.instructions) {
+      if (!differences.length) differences = ["The saved draft is blank"];
+      return "empty";
+    }
+    return differences.length === 0 ? "same" : "conflict";
+  }
+
+  function saveSharedSet(set: SharedSet["set"]) {
+    localStorage.setItem(MATHEX_DRAFT_KEY, JSON.stringify(set));
+    status = "imported";
+  }
+
+  function draftStorageError() {
+    error =
+      "This browser could not read or save the draft. Your existing draft has not changed. Check your browser storage and open this link again.";
+    status = "error";
+  }
+
+  async function receiveSet(set: SharedSet["set"]) {
+    try {
+      await withMathexDraftLock(() => {
+        if (disposed) return;
+        const result = reviewDraft(localStorage.getItem(MATHEX_DRAFT_KEY), set);
+        if (result === "empty") saveSharedSet(set);
+        else status = result;
+      });
+    } catch {
+      if (!disposed) draftStorageError();
     }
   }
 
-  function replaceAndOpen() {
-    saveSharedSet();
-    if (status === "imported") goto("/mathex/app/create/editor");
+  async function replaceAndOpen() {
+    if (!share || replacing || status !== "conflict") return;
+    const set = share.set;
+    replacing = true;
+    try {
+      const replaced = await withMathexDraftLock(() => {
+        if (disposed) return false;
+        const raw = localStorage.getItem(MATHEX_DRAFT_KEY);
+        if (raw !== reviewedDraft) {
+          status = reviewDraft(raw, set) === "same" ? "same" : "conflict";
+          notice = "Your draft changed in another tab. Review the updated comparison before replacing it.";
+          return false;
+        }
+        saveSharedSet(set);
+        return true;
+      });
+      if (replaced && !disposed) void goto("/mathex/app/create/editor");
+    } catch {
+      if (!disposed) draftStorageError();
+    } finally {
+      replacing = false;
+    }
   }
 
   function backupLocal() {
-    downloadSetJson(localRaw, "mathex-local-draft-backup.json");
+    if (!share || replacing) return;
+    try {
+      const raw = localStorage.getItem(MATHEX_DRAFT_KEY);
+      if (raw !== reviewedDraft) {
+        status = reviewDraft(raw, share.set) === "same" ? "same" : "conflict";
+        notice = raw
+          ? "Your draft changed in another tab. This backup contains the draft in the updated comparison."
+          : "There is no draft to back up. Review the updated comparison before continuing.";
+      }
+      if (raw) downloadSetJson(reviewedValue, "mathex-local-draft-backup.json");
+    } catch {
+      draftStorageError();
+    }
   }
 
   onMount(() => {
@@ -54,42 +130,20 @@
     socket.once("connect", () =>
       socket.emit("getShare", page.params.token || "", (result) => {
         socket.disconnect();
+        if (disposed) return;
         if (!result.ok) {
           error = result.error;
           status = "error";
           return;
         }
         share = result.share;
-        const raw = localStorage.getItem(MATHEX_DRAFT_KEY);
-        if (!raw) {
-          saveSharedSet();
-          return;
-        }
-        try {
-          localRaw = JSON.parse(raw);
-        } catch {
-          localRaw = raw;
-          differences = ["Your draft is not valid JSON, so it cannot be compared"];
-          status = "conflict";
-          return;
-        }
-        const local = parseQuestionSet(localRaw);
-        if (!local.success) {
-          differences = local.error.issues.map(
-            (issue) => `Your draft, ${issue.path.join(".") || "root"}: ${issue.message}`
-          );
-          status = "conflict";
-          return;
-        }
-        const meaningfulLocal = local.data.questions.length > 0 || local.data.name || local.data.instructions;
-        if (!meaningfulLocal) {
-          saveSharedSet();
-          return;
-        }
-        differences = questionSetDifferences(local.data, result.share.set);
-        status = differences.length === 0 ? "same" : "conflict";
+        void receiveSet(result.share.set);
       })
     );
+    return () => {
+      disposed = true;
+      socket.disconnect();
+    };
   });
 </script>
 
@@ -110,6 +164,7 @@
       <p class="kicker warn">Your draft is different</p>
       <h1>Replace your draft with “{share?.set.name || "the shared set"}”?</h1>
       <p class="lede">This replaces the draft saved in this browser. Back it up first if you want to keep it.</p>
+      <p class:lede={!!notice} role="status">{notice}</p>
       <div class="diff">
         <p>What would change</p>
         <ul>
@@ -117,8 +172,12 @@
         </ul>
       </div>
       <div class="actions">
-        <button type="button" class="mx-btn" onclick={backupLocal}><Download class="size-4" /> Back up my draft</button>
-        <button type="button" class="mx-btn danger" onclick={replaceAndOpen}>Replace and open</button>
+        <button type="button" class="mx-btn" onclick={backupLocal} disabled={replacing || !reviewedDraft}
+          ><Download class="size-4" /> Back up my draft</button
+        >
+        <button type="button" class="mx-btn danger" onclick={replaceAndOpen} disabled={replacing}
+          >Replace and open</button
+        >
         <a class="mx-btn ghost" href="/mathex/app/create/editor">Keep my draft</a>
       </div>
     {:else}

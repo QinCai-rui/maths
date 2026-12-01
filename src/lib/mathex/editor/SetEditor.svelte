@@ -10,6 +10,7 @@
   import { toast } from "svelte-sonner";
   import { copyText } from "#lib/utils.js";
   import { QuestionSet } from "#lib/mathex/schemas.js";
+  import { MATHEX_DRAFT_KEY, withMathexDraftLock } from "#lib/mathex/set-draft.js";
   import { pdfOptionIssues, questionIssues } from "#lib/mathex/set-issues.js";
   import type {
     CollaborativeQuestionValue,
@@ -75,7 +76,6 @@
     status: "applied" | "undone";
   };
 
-  const DRAFT_KEY = "mathex-draft";
   const ROOM_SET_KEY = "mathex-room-set";
   const MAX_QUESTIONS = 100;
   const QUESTION_SEND_DELAY_MS = 300;
@@ -144,7 +144,9 @@
   let displayName = $state("");
   let ready = $state(false);
   let localSaved = $state(true);
+  let localDraftConflict = $state(false);
   let draftLoadFailed = $state(false);
+  let lastSavedDraft: string | null = null;
   let lastServerMetadata = "";
   let lastServerPdf = "";
   const lastQuestionSent = new Map<string, string>();
@@ -456,7 +458,8 @@
 
   function loadLocalDraft() {
     try {
-      const parsed = JSON.parse(localStorage.getItem(DRAFT_KEY) || "null");
+      lastSavedDraft = localStorage.getItem(MATHEX_DRAFT_KEY);
+      const parsed = JSON.parse(lastSavedDraft || "null");
       if (parsed !== null && typeof parsed !== "object") throw new Error("Invalid draft");
       loadSource(Array.isArray(parsed) ? { questions: parsed } : parsed || {});
     } catch {
@@ -465,10 +468,22 @@
     }
   }
 
-  function saveLocalDraft() {
+  async function saveLocalDraft() {
+    localTimer = null;
     try {
-      localStorage.setItem(DRAFT_KEY, JSON.stringify(plainSet()));
-      localSaved = true;
+      await withMathexDraftLock(() => {
+        const current = localStorage.getItem(MATHEX_DRAFT_KEY);
+        const next = JSON.stringify(plainSet());
+        // A queued autosave must not overwrite a shared replacement or another tab's save.
+        if (current !== lastSavedDraft && current !== next) {
+          localDraftConflict = true;
+          return;
+        }
+        if (current !== next) localStorage.setItem(MATHEX_DRAFT_KEY, next);
+        lastSavedDraft = next;
+        localDraftConflict = false;
+        localSaved = true;
+      });
     } catch {
       toast.error("The draft could not be saved in this browser. It may be too large.");
     }
@@ -1176,7 +1191,9 @@
 
   async function downloadJson() {
     if (!(await loadAllQuestions())) return;
-    const contents = draftLoadFailed ? localStorage.getItem(DRAFT_KEY) || "" : JSON.stringify(plainSet(), null, 2);
+    const contents = draftLoadFailed
+      ? localStorage.getItem(MATHEX_DRAFT_KEY) || ""
+      : JSON.stringify(plainSet(), null, 2);
     const blob = new Blob([contents], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement("a");
@@ -1486,7 +1503,9 @@
               <span class="warn"><WifiOff class="size-3" /> Reconnecting…</span>
             {/if}
           {:else}
-            <span title="Saved in this browser">{localSaved ? "Saved" : "Saving…"}</span>
+            <span title={localDraftConflict ? "Draft not saved in this tab" : "Saved in this browser"}
+              >{localSaved ? "Saved" : localDraftConflict ? "Not saved" : "Saving…"}</span
+            >
           {/if}
         </div>
       </div>
@@ -1744,6 +1763,12 @@
             Your saved draft could not be read. It has not been overwritten. Choose Files → Import set to open a backup,
             or
             <button type="button" class="underline" onclick={() => (confirmNewSet = true)}>start a blank set</button>.
+          </div>
+        {/if}
+        {#if localDraftConflict}
+          <div class="mx-banner warn" role="status">
+            The saved draft changed in another tab. To keep your edits, choose Files → Download as JSON before
+            reloading.
           </div>
         {/if}
         {#if sessionStatus === "ended"}
