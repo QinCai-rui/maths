@@ -313,6 +313,71 @@ describe("online rooms through real sockets", () => {
     late.emit("join", "Bob", "bob");
     expect(await denied).toContain("Late joining");
   });
+  test.each([[true], [false]])("a finished room preserves its results with allowLateJoin=%p", async (allowLateJoin) => {
+    const { host, id } = await createRoom({ allowLateJoin });
+    const zora = await join(id, "Zora", "zora");
+    await start(host, zora);
+    const nextQuestion = event(zora, "newQuestion");
+    zora.emit("skip", 1);
+    await nextQuestion;
+
+    const finished = event(zora, "gameFinish");
+    const hasFinishTime = (entries: LeaderboardEntry[]) => entries[0]?.totalMs != null;
+    const hostStandings = eventWhere(host, "leaderboard", hasFinishTime);
+    const playerStandings = eventWhere(zora, "leaderboard", hasFinishTime);
+    host.emit("finish");
+    const [, finalHostStandings, finalPlayerStandings] = await Promise.all([finished, hostStandings, playerStandings]);
+    expect(finalHostStandings).toMatchObject([{ rank: 1, name: "Zora", correctCount: 0, skips: 1 }]);
+    const store = new RoomStore(databasePath);
+    const savedResults = store.loadRooms().get(id)!;
+    expect(savedResults.state).toBe("finished");
+    zora.disconnect();
+
+    const late = await connect(`/room-${id}`);
+    const denied = event<string>(late, "joinDenied");
+    late.emit("join", "Ada", "ada");
+    expect(await denied).toBe("This round has finished.");
+
+    const returning = await connect(`/room-${id}`);
+    const returned = event(returning, "gameFinish");
+    const returnedStandings = event<LeaderboardEntry[]>(returning, "leaderboard");
+    const currentHostStandings = event<LeaderboardEntry[]>(host, "leaderboard");
+    returning.emit("join", "Zora", "zora");
+    await returned;
+    expect(await returnedStandings).toEqual(finalPlayerStandings);
+    expect(exportableResults(await currentHostStandings)).toEqual(exportableResults(finalHostStandings));
+    expect(store.loadRooms().get(id)).toEqual(savedResults);
+  });
+  test.each(["join", "timer edit"])(
+    "an elapsed deadline closes the roster when %s reaches the server first",
+    async (first) => {
+      const { host, id } = await createRoom({ gameTimerMs: 30000 });
+      const alice = await join(id);
+      const deadline = eventWhere<number>(alice, "gameEndsAt", (value) => typeof value === "number");
+      await start(host, alice);
+      const endsAt = await deadline;
+      const late = await connect(`/room-${id}`);
+
+      const clock = spyOn(Date, "now").mockReturnValue(endsAt);
+      try {
+        const finished = event(alice, "gameFinish");
+        const denied = event<string>(late, "joinDenied");
+        if (first === "timer edit") {
+          host.emit("setGameTimer", null);
+          await finished;
+        }
+        late.emit("join", "Bob", "bob");
+        const [reason] = await Promise.all([denied, finished]);
+        expect(reason).toBe("This round has finished.");
+      } finally {
+        clock.mockRestore();
+      }
+
+      const stored = new RoomStore(databasePath).loadRooms().get(id)!;
+      expect(stored.state).toBe("finished");
+      expect([...stored.players.keys()]).toEqual(["alice"]);
+    }
+  );
   test("denied and unjoined sockets receive neither room chat nor standings", async () => {
     const { host, id } = await createRoom({ allowLateJoin: false, allowChat: true });
     const alice = await join(id);

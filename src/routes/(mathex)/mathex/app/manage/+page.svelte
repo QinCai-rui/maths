@@ -674,7 +674,7 @@
           <AlertDialog.Header>
             <AlertDialog.Title>Remove {kickTarget?.name ?? "this player"}?</AlertDialog.Title>
             <AlertDialog.Description>
-              They leave the room now. They can rejoin if late join is on.
+              They leave the room now. They can rejoin while the round is open if late joining is enabled.
             </AlertDialog.Description>
           </AlertDialog.Header>
           <AlertDialog.Footer>
