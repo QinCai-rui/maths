@@ -42,13 +42,15 @@ for (const mode of ["the regular round", "focus mode"]) {
     await expect(prompt).toHaveText("6 - 6 = ?");
     await expect(input).toBeFocused();
 
-    await page.keyboard.press("Space");
-    await expect(input).toHaveValue(" ");
-    await page.keyboard.press("Enter");
-    await expect(prompt).toHaveText("6 - 6 = ?");
-    await expect(score).toHaveText("0");
-    await expect(streak).toHaveText(/Streak\s*0/);
-    await expect(progress).toHaveText("0/10");
+    for (const blank of ["", " "]) {
+      if (blank) await page.keyboard.press("Space");
+      await expect(input).toHaveValue(blank);
+      await page.keyboard.press("Enter");
+      await expect(prompt).toHaveText("6 - 6 = ?");
+      await expect(score).toHaveText("0");
+      await expect(streak).toHaveText(/Streak\s*0/);
+      await expect(progress).toHaveText("0/10");
+    }
 
     await page.keyboard.press("Backspace");
     await page.keyboard.press("0");
