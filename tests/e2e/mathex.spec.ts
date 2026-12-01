@@ -169,6 +169,7 @@ for (const theme of ["light", "dark"] as const) {
       await player.getByRole("textbox", { name: "Your answer" }).fill("6");
       await player.getByRole("button", { name: "Lock in answer" }).press("Enter");
       await expect(player.getByRole("heading", { name: "Finished", exact: true })).toBeVisible();
+      await expect(player.getByText("Your last answer was correct.", { exact: true })).toBeVisible();
 
       // Finishing all questions does not necessarily end the host's round.
       await expect(host.getByRole("button", { name: "Finish round", exact: true })).toBeVisible();

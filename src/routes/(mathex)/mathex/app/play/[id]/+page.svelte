@@ -142,6 +142,7 @@
   let running: number | false = $state(false);
   let runningDuration = $state(16000);
   let runningVisible = $state(0);
+  let lastAnswerCorrect = $state(false);
   let currentQuestion: {
     number: number;
     content: string;
@@ -216,6 +217,7 @@
       skipConfirmOpen = false;
       answer = null;
       answers = answerGroups.map(() => null);
+      lastAnswerCorrect = false;
       currentQuestion = {
         number: questionNumber,
         content: DOMPurify.sanitize(content),
@@ -239,6 +241,7 @@
   socket.on("answerResult", (correct) => {
     submittingAnswer = false;
     clearTimeout(answerTimer);
+    lastAnswerCorrect = correct;
     if (!correct) answer = null;
   });
   socket.on("stopRunning", () => {
@@ -669,6 +672,9 @@
         </div>
         <p class="mathex-kicker mt-5">Round complete</p>
         <Header size="h1" class="mt-2 text-4xl tracking-[-0.04em]">Finished</Header>
+        {#if lastAnswerCorrect}
+          <p class="mt-2 text-sm">Your last answer was correct.</p>
+        {/if}
         {#if leaderboard.length > 0}
           {@const myEntry = leaderboard.find((e) => e.playerId === publicPlayerId)}
           {#if myEntry}

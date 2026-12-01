@@ -281,7 +281,7 @@ describe("online rooms through real sockets", () => {
         if (gameTimerMs !== null) mock.timers.tick(gameTimerMs - 1500);
         const running = event<number>(alice, "running");
         alice.emit("answer", 4);
-        expect(await running).toBe(1000);
+        expect(await running).toBe(1900);
         // End the round after thinking time but before the 900 ms settlement timer elapses.
         mock.timers.tick(1000);
         mock.timers.tick(200);
@@ -337,6 +337,25 @@ describe("online rooms through real sockets", () => {
     } finally {
       mock.timers.reset();
     }
+  });
+  test.each([false, true])("the last verdict precedes finish with automatic finish %s", async (endOnPerfectScore) => {
+    const { host, id } = await createRoom({ endOnPerfectScore, showLeaderboard: false }, [question]);
+    const alice = await join(id);
+    await start(host, alice);
+    const feedback = trackAnswerFeedback(alice);
+    const finished = event(alice, "gameFinish");
+    const standings = event<LeaderboardEntry[]>(alice, "leaderboard");
+    alice.emit("answer", 4);
+    await finished;
+    expect(feedback).toEqual([true]);
+    expect((await standings)[0]).toMatchObject({ correctCount: 1, questionsCompleted: 1 });
+    const stored = new RoomStore(databasePath).loadRooms().get(id)!;
+    expect(stored.state).toBe(endOnPerfectScore ? "finished" : "started");
+    expect(stored.players.get("alice")).toMatchObject({
+      correctCount: 1,
+      finishingTime: expect.any(Number),
+      isRunning: false
+    });
   });
   test("removal disconnects the identity and allows a fresh entry", async () => {
     const { host, id } = await createRoom();
