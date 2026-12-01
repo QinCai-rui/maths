@@ -2,23 +2,10 @@
 // PDF, render maths inline with KaTeX MathML, and shrink overflowing slips the same way.
 
 import { renderMath } from "../content";
-import { expressionToLatex } from "../expression";
+import { answerKeySolutions, markerNotes, partName } from "./answer-key";
 import { ANSWER_KEY_NOTES_WIDTH_PERCENT, SLIP_GEOMETRY as G } from "./geometry";
 import { listMarkers } from "./blocks";
-import {
-  ACCENT,
-  coverLabel,
-  FONT_FILES,
-  INK,
-  MUTED,
-  markerNotes,
-  partName,
-  SANS_FACE,
-  SERIF_FACE,
-  solutionGroups,
-  WARN,
-  type QuestionSetValue
-} from "./pdf";
+import { ACCENT, coverLabel, FONT_FILES, INK, MUTED, SANS_FACE, SERIF_FACE, WARN, type QuestionSetValue } from "./pdf";
 import { TYPE } from "./layout";
 
 type Item = QuestionSetValue["questions"][number];
@@ -199,22 +186,24 @@ ${[1, 2, 3, 4, 5, 6, 7, 8].map((level) => `.content li[data-level="${level}"]::b
 }
 
 function answerHtml(question: Item) {
-  const groups = solutionGroups(question);
+  const { groups, expressionRule } = answerKeySolutions(question);
   const labelled = question.requireAllSolutionGroups && groups.length > 1;
   const parts = groups.map((group, index) => {
     const values = group.length
       ? group
-          .map((solution) =>
-            solution.type === "expression"
-              ? renderMath(`$$${expressionToLatex(String(solution.value))}$$`)
-              : escapeHtml(String(solution.value))
-          )
+          .map((solution) => {
+            if (solution.type === "text") return escapeHtml(solution.text);
+            const math = renderMath(`$$${solution.latex}$$`);
+            const spelling = solution.spelling ? ` <span class="spelling">${escapeHtml(solution.spelling)}</span>` : "";
+            return math + spelling;
+          })
           .join(' <span class="or">or</span> ')
       : '<span class="none">—</span>';
     return `<div class="part">${labelled ? `<div class="label small">${partName(index)}</div>` : ""}<div class="values">${values}</div></div>`;
   });
   if (labelled && question.solutionOrderMatters)
     parts.push('<div class="label small order">Parts must be in order</div>');
+  if (expressionRule) parts.push(`<div class="expression-rule">${expressionRule}</div>`);
   return parts.join("");
 }
 
@@ -255,6 +244,8 @@ tr { break-inside: avoid; page-break-inside: avoid; }
 .label.small { font-size: ${Math.max(5.5, size * 0.68)}pt; line-height: 1.5; }
 .part + .part { margin-top: ${size * 0.45}pt; }
 .values { overflow-wrap: anywhere; }
+.spelling { white-space: break-spaces; font-family: "${SANS_FACE}", sans-serif; color: #555; }
+.expression-rule { margin-top: 4pt; color: #555; font: 600 ${Math.max(5.5, size * 0.68)}pt/1.5 "${SANS_FACE}", sans-serif; }
 .or { font-style: italic; color: #7a7a7a; }
 .none { color: ${MUTED}; }
 .order { margin-top: 4pt; color: #6b5a1f; }

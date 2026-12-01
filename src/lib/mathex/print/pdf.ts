@@ -3,8 +3,8 @@
 // whose top margins put every word and formula on one shared baseline.
 
 import type { z } from "zod";
-import type { Question, QuestionSet } from "../schemas";
-import { expressionToLatex } from "../expression";
+import type { QuestionSet } from "../schemas";
+import { answerKeySolutions, markerNotes, partName, type AnswerKeySolution } from "./answer-key";
 import { ANSWER_KEY_NOTES_WIDTH_PERCENT, SLIP_GEOMETRY as G } from "./geometry";
 import { mathAtoms, parseBlocks, type Block } from "./blocks";
 import {
@@ -20,7 +20,6 @@ import {
 } from "./layout";
 
 export type QuestionSetValue = z.infer<typeof QuestionSet>;
-type Item = z.infer<typeof Question>;
 type PdfNode = Record<string, unknown>;
 
 export const PT_PER_MM = 72 / 25.4;
@@ -274,6 +273,10 @@ function textProps(style: TextStyle): PdfNode {
   if (decoration.length) props.decoration = decoration.length === 1 ? decoration[0] : decoration;
   if (style.link) props.link = style.link;
   if (style.color) props.color = style.color;
+  if (style.preserveSpaces) {
+    props.preserveLeadingSpaces = true;
+    props.preserveTrailingSpaces = true;
+  }
   return props;
 }
 
@@ -569,65 +572,39 @@ export async function downloadQuestionSet(set: QuestionSetValue) {
 // ---------------------------------------------------------------------------------------------
 // Answer key
 
-export function solutionGroups(question: Item) {
-  if (!question.requireAllSolutionGroups) return [question.solutions];
-  const groups = new Map<number, Item["solutions"]>();
-  for (const solution of question.solutions) {
-    const group = solution.group ?? 0;
-    groups.set(group, [...(groups.get(group) || []), solution]);
-  }
-  return [...groups.entries()].sort(([a], [b]) => a - b).map(([, solutions]) => solutions);
-}
-
-export function partName(index: number) {
-  let name = "";
-  let value = index + 1;
-  while (value > 0) {
-    name = String.fromCharCode(65 + ((value - 1) % 26)) + name;
-    value = Math.floor((value - 1) / 26);
-  }
-  return `Part ${name}`;
-}
-
-export function markerNotes(question: Item) {
-  const notes = question.answerComment.trim();
-  // The retired editor generated these notes from the skip setting itself.
-  if ((!question.skippable && notes === "[Not skippable]") || (question.skippable && notes === "[Skippable]"))
-    return "";
-  return notes;
-}
-
 const OR_STYLE: TextStyle = { family: "serif", italics: true, color: "#7a7a7a" };
+const SPELLING_STYLE: TextStyle = { family: "sans", color: "#555555", preserveSpaces: true };
 
-function solutionAtoms(group: Item["solutions"]): Atom[] {
+function solutionAtoms(group: AnswerKeySolution[]): Atom[] {
   if (!group.length) return [{ type: "text", text: "—", style: { family: "serif", color: MUTED } }];
-  return group.flatMap((solution, index): Atom[] => {
-    const value: Atom =
-      solution.type === "expression"
-        ? { type: "math", latex: expressionToLatex(String(solution.value)), scale: 1, style: { family: "serif" } }
-        : { type: "text", text: String(solution.value), style: { family: "serif" } };
-    return index ? [{ type: "text", text: " or ", style: OR_STYLE }, value] : [value];
+  return group.flatMap((solution, index) => {
+    const atoms: Atom[] = [];
+    if (index) atoms.push({ type: "text", text: " or ", style: OR_STYLE });
+    if (solution.type === "text") {
+      atoms.push({ type: "text", text: solution.text, style: { family: "serif" } });
+    } else {
+      atoms.push({ type: "math", latex: solution.latex, scale: 1, style: { family: "serif" } });
+      if (solution.spelling) {
+        atoms.push(
+          { type: "text", text: " ", style: { family: "sans" } },
+          { type: "text", text: solution.spelling, style: SPELLING_STYLE }
+        );
+      }
+    }
+    return atoms;
   });
 }
 
-export async function downloadAnswerSet(set: QuestionSetValue) {
-  const pdfMake = await loadPdfMake();
-  const measure = createMeasure();
-  const size = set.pdfOptions.answerTextSize;
-  const margin = mm(18);
-  const contentWidth = mm(G.pageWidthMm) - 2 * margin;
-  const paddings = { left: [0, 8, 8], right: [6, 10, 0] };
-  const numberWidth = Math.max(20, size * 2.2);
-  const notesWidth = (contentWidth * ANSWER_KEY_NOTES_WIDTH_PERCENT) / 100 - paddings.left[2];
-  const answerWidth = contentWidth - numberWidth - notesWidth - 32;
+export async function answerKeyRows(
+  questions: QuestionSetValue["questions"],
+  answerWidth: number,
+  size: number,
+  measure: Measure
+) {
   const smallSize = Math.max(5.5, size * 0.68);
-  const title = set.name.trim() || "Untitled set";
-
-  const header = ["No.", "Answer", "Marking notes"].map((text) => labelNode(text, 7, "#555555"));
-  const rows: PdfNode[][] = [header];
-  for (let index = 0; index < set.questions.length; index++) {
-    const question = set.questions[index];
-    const groups = solutionGroups(question);
+  const rows: PdfNode[][] = [];
+  for (const [index, question] of questions.entries()) {
+    const { groups, expressionRule } = answerKeySolutions(question);
     const labelled = question.requireAllSolutionGroups && groups.length > 1;
     const answer: PdfNode[] = [];
     let firstAscent = size * TYPE.serifAscent;
@@ -647,6 +624,16 @@ export async function downloadAnswerSet(set: QuestionSetValue) {
     }
     if (labelled && question.solutionOrderMatters)
       answer.push(labelNode("Parts must be in order", smallSize, "#6b5a1f", [0, 4, 0, 0]));
+    if (expressionRule) {
+      answer.push({
+        text: expressionRule,
+        font: "Sans",
+        bold: true,
+        fontSize: smallSize,
+        color: "#555555",
+        margin: [0, 4, 0, 0]
+      });
+    }
 
     const notes: PdfNode[] = [];
     if (!question.skippable) notes.push(labelNode("Not skippable", smallSize, WARN, [0, 1, 0, 2]));
@@ -667,6 +654,22 @@ export async function downloadAnswerSet(set: QuestionSetValue) {
       { stack: notes }
     ]);
   }
+  return rows;
+}
+
+export async function downloadAnswerSet(set: QuestionSetValue) {
+  const pdfMake = await loadPdfMake();
+  const measure = createMeasure();
+  const size = set.pdfOptions.answerTextSize;
+  const margin = mm(18);
+  const contentWidth = mm(G.pageWidthMm) - 2 * margin;
+  const paddings = { left: [0, 8, 8], right: [6, 10, 0] };
+  const numberWidth = Math.max(20, size * 2.2);
+  const notesWidth = (contentWidth * ANSWER_KEY_NOTES_WIDTH_PERCENT) / 100 - paddings.left[2];
+  const answerWidth = contentWidth - numberWidth - notesWidth - 32;
+  const title = set.name.trim() || "Untitled set";
+  const header = ["No.", "Answer", "Marking notes"].map((text) => labelNode(text, 7, "#555555"));
+  const rows = [header, ...(await answerKeyRows(set.questions, answerWidth, size, measure))];
 
   await pdfMake
     .createPdf({
