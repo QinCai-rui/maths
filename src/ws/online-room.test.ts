@@ -195,29 +195,36 @@ describe("online rooms through real sockets", () => {
     expect(exportableResults(await currentHostStandings)).toEqual(exportableResults(finalHostStandings));
     expect(store.loadRooms().get(id)).toEqual(savedResults);
   });
-  test("an elapsed deadline denies a new player before the timer callback runs", async () => {
-    const { host, id } = await createRoom({ gameTimerMs: 30000 });
-    const alice = await join(id);
-    const deadline = eventWhere<number>(alice, "gameEndsAt", (value) => typeof value === "number");
-    await start(host, alice);
-    const endsAt = await deadline;
-    const late = await connect(`/room-${id}`);
+  test.each(["join", "timer edit"])(
+    "an elapsed deadline closes the roster when %s reaches the server first",
+    async (first) => {
+      const { host, id } = await createRoom({ gameTimerMs: 30000 });
+      const alice = await join(id);
+      const deadline = eventWhere<number>(alice, "gameEndsAt", (value) => typeof value === "number");
+      await start(host, alice);
+      const endsAt = await deadline;
+      const late = await connect(`/room-${id}`);
 
-    const clock = spyOn(Date, "now").mockReturnValue(endsAt);
-    try {
-      const finished = event(alice, "gameFinish");
-      const denied = event<string>(late, "joinDenied");
-      late.emit("join", "Bob", "bob");
-      const [reason] = await Promise.all([denied, finished]);
-      expect(reason).toBe("This round has finished.");
-    } finally {
-      clock.mockRestore();
+      const clock = spyOn(Date, "now").mockReturnValue(endsAt);
+      try {
+        const finished = event(alice, "gameFinish");
+        const denied = event<string>(late, "joinDenied");
+        if (first === "timer edit") {
+          host.emit("setGameTimer", null);
+          await finished;
+        }
+        late.emit("join", "Bob", "bob");
+        const [reason] = await Promise.all([denied, finished]);
+        expect(reason).toBe("This round has finished.");
+      } finally {
+        clock.mockRestore();
+      }
+
+      const stored = new RoomStore(databasePath).loadRooms().get(id)!;
+      expect(stored.state).toBe("finished");
+      expect([...stored.players.keys()]).toEqual(["alice"]);
     }
-
-    const stored = new RoomStore(databasePath).loadRooms().get(id)!;
-    expect(stored.state).toBe("finished");
-    expect([...stored.players.keys()]).toEqual(["alice"]);
-  });
+  );
   test("denied and unjoined sockets receive neither room chat nor standings", async () => {
     const { host, id } = await createRoom({ allowLateJoin: false, allowChat: true });
     const alice = await join(id);

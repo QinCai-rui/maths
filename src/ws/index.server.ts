@@ -238,6 +238,10 @@ export const createWSServer = (base: ServerInstance) => {
     });
     socket.on("setGameTimer", (minutes) => {
       if (minutes !== null && (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes < 0)) return;
+      if (room.state === "started" && room.endsAt !== null && room.endsAt <= Date.now()) {
+        finishRoom(room, "Time is up! The game has finished.");
+        return;
+      }
       const ms = minutes ? Math.round(Math.min(Math.max(minutes, 0.5), 480) * 60000) : null;
       room.settings.gameTimerMs = ms;
       clearEndTimer(room.id);
