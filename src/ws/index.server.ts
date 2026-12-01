@@ -543,7 +543,8 @@ export const createWSServer = (base: ServerInstance) => {
       if (socket.data.currentQuestion > room.questions.length) return;
 
       const currentQuestion = room.questions[socket.data.currentQuestion - 1];
-      if (!currentQuestion.skippable) return;
+      // A legacy room may contain a question that cannot be marked at all.
+      if (!currentQuestion.skippable && currentQuestion.solutions.length > 0) return;
 
       socket.data.skips++;
       socket.data.questionsCompleted++;

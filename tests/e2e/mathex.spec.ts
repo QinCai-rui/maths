@@ -103,16 +103,28 @@ test("set editor renders math and exports both print PDFs", async ({ page }) => 
   }
 });
 
-test("a set with no solutions for a question can be exported but cannot create an online room", async ({ page }) => {
+test("a set with no solutions for a question can be exported but cannot create an online room", async ({
+  page,
+  isMobile
+}) => {
   const draft = {
     name: "Incomplete set",
-    questions: [questions[0], { ...questions[1], solutions: [], requireAllSolutionGroups: true }]
+    questions: [questions[0], { ...questions[1], requireAllSolutionGroups: true }]
   };
   await page.addInitScript((draft) => {
-    if (location.pathname.endsWith("/editor")) localStorage.setItem("mathex-draft", JSON.stringify(draft));
+    if (location.pathname.endsWith("/editor") && !localStorage.getItem("mathex-draft")) {
+      localStorage.setItem("mathex-draft", JSON.stringify(draft));
+    }
   }, draft);
   await visit(page, "/mathex/app/create/editor");
   await expect(page.getByRole("textbox", { name: "Set title", exact: true })).toHaveValue(draft.name);
+  if (isMobile) await page.getByRole("button", { name: "Contents", exact: true }).click();
+  await page.getByRole("button", { name: /What is 3 \+ 3\?/ }).click();
+  await page.getByRole("button", { name: "Remove answer", exact: true }).click();
+  await expect
+    .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("mathex-draft")!).questions[1].solutions))
+    .toEqual([]);
+  await page.reload();
 
   const files = page.getByRole("button", { name: "Files", exact: true });
   await files.click();
@@ -124,7 +136,9 @@ test("a set with no solutions for a question can be exported but cannot create a
     await files.click();
     const pdf = page.waitForEvent("download");
     await page.getByRole("menuitem", { name, exact: true }).click();
-    expect((await pdf).suggestedFilename()).toMatch(/\.pdf$/);
+    const download = await pdf;
+    expect(download.suggestedFilename()).toMatch(/\.pdf$/);
+    expect((await readFile(await download.path())).subarray(0, 5).toString()).toBe("%PDF-");
   }
 
   await files.click();

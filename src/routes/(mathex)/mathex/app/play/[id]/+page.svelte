@@ -570,7 +570,7 @@
               </div>
               {#if !hasSolutions}
                 <p class="mt-6 text-sm text-muted-foreground" role="status">
-                  This question has no accepted answers. Let your host know so they can fix the set.
+                  This question has no accepted answers. Skip it to continue without earning a point.
                 </p>
               {:else}
                 <form
@@ -621,7 +621,7 @@
                   >
                 </form>
               {/if}
-              {#if currentQuestion.skippable}
+              {#if currentQuestion.skippable || !hasSolutions}
                 <Button variant="outline" class="mt-2 w-full gap-2" size="lg" onclick={confirmSkip}>
                   <CircleMinus class="h-4 w-4" /> Skip question
                 </Button>
