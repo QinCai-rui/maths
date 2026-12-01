@@ -55,6 +55,7 @@ export const createWSServer = (base: ServerInstance) => {
   }
   const endTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const answerTimers = new Set<ReturnType<typeof setTimeout>>();
+  const skipTimers = new Map<RoomSocketData, ReturnType<typeof setTimeout>>();
   const chatRates = new Map<string, number[]>();
   function later(callback: () => void, delay: number) {
     const timer = setTimeout(() => {
@@ -182,6 +183,7 @@ export const createWSServer = (base: ServerInstance) => {
         player.finishingTime = null;
         player.isRunning = false;
         player.runningUntil = null;
+        clearSkipTrip(player);
         player.correctCount = 0;
         player.questionsCompleted = 0;
         player.correctReachedAtMs = null;
@@ -258,6 +260,7 @@ export const createWSServer = (base: ServerInstance) => {
       chatRates.delete(`${room.id}:${playerId}`);
       target.isRunning = false;
       target.runningUntil = null;
+      clearSkipTrip(target);
       appendLog(room, {
         timestamp: Date.now(),
         playerName: target.name || "Unknown",
@@ -324,6 +327,7 @@ export const createWSServer = (base: ServerInstance) => {
       name: null,
       isRunning: false,
       runningUntil: null,
+      skipRunningUntil: null,
       awaySince: null,
       visibilityFlags: 0,
       skips: 0,
@@ -394,8 +398,12 @@ export const createWSServer = (base: ServerInstance) => {
           socket.emit("leaderboard", playerLeaderboard(room));
           return;
         }
-        const question = room.questions[socket.data.currentQuestion - 1];
         socket.emit("gameStart", socket.data.startingTime || Date.now());
+        if (socket.data.skipRunningUntil !== null) {
+          socket.emit("running", Math.max(0, socket.data.skipRunningUntil - Date.now()), socket.data.currentQuestion);
+          return;
+        }
+        const question = room.questions[socket.data.currentQuestion - 1];
         socket.emit(
           "newQuestion",
           question.contents,
@@ -543,55 +551,37 @@ export const createWSServer = (base: ServerInstance) => {
       const currentQuestion = room.questions[expectedQuestion - 1];
       if (!currentQuestion?.skippable) return;
 
-      socket.data.skips++;
-      socket.data.questionsCompleted++;
+      const player = socket.data;
+      const skippedAt = Date.now();
+      const hasNextQuestion = player.currentQuestion < room.questions.length;
+      player.skips++;
+      player.questionsCompleted++;
+      if (hasNextQuestion) player.skipRunningUntil = skippedAt + room.runningTimeMs;
+      else player.finishingTime = skippedAt;
 
       const skipLog: LogEntry = {
-        timestamp: Date.now(),
-        playerName: socket.data.name || "Unknown",
-        playerId: socket.data.playerId!,
+        timestamp: skippedAt,
+        playerName: player.name || "Unknown",
+        playerId: player.playerId!,
         type: "skipped",
-        questionNumber: socket.data.currentQuestion
+        questionNumber: player.currentQuestion
       };
-      room.logs.push(skipLog);
-      saveRoom(room);
-      roomManageNamespace.emit("log", skipLog);
 
-      if (socket.data.currentQuestion >= room.questions.length) {
-        socket.data.finishingTime = Date.now();
-        emitToPlayer(room, socket.data, "gameFinish");
-        emitToPlayer(room, socket.data, "leaderboard", playerLeaderboard(room));
-        publishLeaderboard(room);
-        roomManageNamespace.emit("alert", "info", `${socket.data.name} has finished (skipped last question)`);
-        const finishLog: LogEntry = {
-          timestamp: Date.now(),
-          playerName: socket.data.name || "Unknown",
-          playerId: socket.data.playerId!,
-          type: "finished",
-          questionNumber: socket.data.currentQuestion
-        };
-        room.logs.push(finishLog);
-        saveRoom(room);
-        roomManageNamespace.emit("log", finishLog);
-        roomManageNamespace.emit("leaderboard", buildLeaderboard(room));
+      if (hasNextQuestion) {
+        appendLog(room, skipLog);
+        emitToPlayer(room, player, "running", room.runningTimeMs, player.currentQuestion);
+        scheduleSkipTrip(room, player);
       } else {
-        socket.data.currentQuestion++;
+        const finishLog: LogEntry = { ...skipLog, type: "finished" };
+        room.logs.push(skipLog, finishLog);
         saveRoom(room);
-        emitToPlayer(room, socket.data, "alert", "info", "Question skipped");
-        const nextQuestion = room.questions[socket.data.currentQuestion - 1];
-        emitToPlayer(
-          room,
-          socket.data,
-          "newQuestion",
-          nextQuestion.contents,
-          answerGroups(nextQuestion),
-          nextQuestion.requireAllSolutionGroups,
-          nextQuestion.solutionOrderMatters,
-          socket.data.currentQuestion,
-          nextQuestion.skippable
-        );
+        roomManageNamespace.emit("log", skipLog);
+        roomManageNamespace.emit("log", finishLog);
+        roomManageNamespace.emit("alert", "info", `${player.name} has finished (skipped last question)`);
+        emitToPlayer(room, player, "gameFinish");
+        emitToPlayer(room, player, "leaderboard", playerLeaderboard(room));
       }
-      io.of(`/manage-${room.id}`).emit("playerData", getPlayers(room));
+      publishPlayers(room);
       publishLeaderboard(room);
     });
     socket.on("sendChat", (text) => {
@@ -673,6 +663,7 @@ export const createWSServer = (base: ServerInstance) => {
       isMember(room, player) &&
       room.state === "started" &&
       !player.isRunning &&
+      player.skipRunningUntil === null &&
       player.finishingTime === null &&
       player.questionsCompleted < room.questions.length
     );
@@ -764,6 +755,54 @@ export const createWSServer = (base: ServerInstance) => {
     );
   }
 
+  function clearSkipTrip(player: RoomSocketData) {
+    const timer = skipTimers.get(player);
+    if (timer !== undefined) clearTimeout(timer);
+    skipTimers.delete(player);
+    player.skipRunningUntil = null;
+  }
+
+  function scheduleSkipTrip(room: Room, player: RoomSocketData) {
+    const until = player.skipRunningUntil;
+    if (until === null) return;
+    const skippedQuestion = player.currentQuestion;
+    const timer = setTimeout(
+      () => {
+        skipTimers.delete(player);
+        if (
+          room.state !== "started" ||
+          !isMember(room, player) ||
+          player.finishingTime !== null ||
+          player.currentQuestion !== skippedQuestion ||
+          player.skipRunningUntil !== until
+        )
+          return;
+        if (room.endsAt !== null && room.endsAt <= Date.now()) {
+          finishRoom(room, "Time is up! The game has finished.");
+          return;
+        }
+        player.skipRunningUntil = null;
+        player.currentQuestion++;
+        saveRoom(room);
+        const nextQuestion = room.questions[player.currentQuestion - 1];
+        emitToPlayer(
+          room,
+          player,
+          "newQuestion",
+          nextQuestion.contents,
+          answerGroups(nextQuestion),
+          nextQuestion.requireAllSolutionGroups,
+          nextQuestion.solutionOrderMatters,
+          player.currentQuestion,
+          nextQuestion.skippable
+        );
+        publishPlayers(room);
+      },
+      Math.max(0, Math.ceil(until - Date.now()))
+    );
+    skipTimers.set(player, timer);
+  }
+
   function finishRoom(room: Room, message: string) {
     if (room.state !== "started") return;
     clearEndTimer(room.id);
@@ -774,6 +813,7 @@ export const createWSServer = (base: ServerInstance) => {
       if (player.startingTime !== null) player.finishingTime ??= now;
       player.isRunning = false;
       player.runningUntil = null;
+      clearSkipTrip(player);
     }
     saveRoom(room);
     emitToMembers(room, "alert", "info", message);
@@ -787,7 +827,9 @@ export const createWSServer = (base: ServerInstance) => {
   }
 
   for (const room of rooms.values()) {
-    if (room.state === "started" && room.endsAt !== null) scheduleEndTimer(room);
+    if (room.state !== "started") continue;
+    if (room.endsAt !== null) scheduleEndTimer(room);
+    for (const player of room.players.values()) scheduleSkipTrip(room, player);
   }
 
   return {
@@ -801,8 +843,10 @@ export const createWSServer = (base: ServerInstance) => {
       }
       for (const timer of endTimers.values()) clearTimeout(timer);
       for (const timer of answerTimers) clearTimeout(timer);
+      for (const timer of skipTimers.values()) clearTimeout(timer);
       endTimers.clear();
       answerTimers.clear();
+      skipTimers.clear();
       chatRates.clear();
     }
   };
