@@ -754,7 +754,11 @@
                 <div class="ml-auto shrink-0 text-right text-xs text-muted-foreground">
                   <div>{entry.correctCount}/{entry.totalQuestions} correct</div>
                   <div>
-                    {entry.totalMs !== null ? `Finish time: ${msToMinutesAndSeconds(entry.totalMs)}` : "Not started"}
+                    {entry.totalMs !== null
+                      ? `Finish time: ${msToMinutesAndSeconds(entry.totalMs)}`
+                      : entry.hasStarted
+                        ? "In progress"
+                        : "Not started"}
                   </div>
                   {@render scoreReached(entry)}
                 </div>
