@@ -15,6 +15,53 @@ test("Basic Facts can be started and answered using the keyboard", async ({ page
   await expect(input).toBeFocused();
 });
 
+for (const mode of ["the regular round", "focus mode"]) {
+  test(`Basic Facts ignores a space and accepts a typed zero in ${mode}`, async ({ page }) => {
+    await visit(page, "/tools/basic-facts");
+    await page.evaluate(() => {
+      // Give the first two questions distinct prompts: 6 - 6, then 9 - 3.
+      const draws = [0.45, 0.45, 0.25, 0.7, 0.2, 0.25];
+      const random = Math.random;
+      Math.random = () => {
+        const draw = draws.shift()!;
+        if (draws.length === 0) Math.random = random;
+        return draw;
+      };
+    });
+    await page.getByRole("button", { name: "Start round" }).press("Enter");
+    // Streak and progress are in the regular round, which is inert in focus mode.
+    const round = page.locator('[aria-label="Basic Facts round"]');
+    const score = round.getByText("Score", { exact: true }).locator("..").locator("p").last();
+    const streak = round.getByText("Streak", { exact: true }).locator("..");
+    const progress = round.getByText(/^\d+\/10$/);
+    const dialog = page.getByRole("dialog", { name: "Basic facts focus mode" });
+    if (mode === "focus mode") await round.getByRole("button", { name: "Enter focus mode" }).press("Enter");
+    const formArea = mode === "focus mode" ? dialog : round;
+    const input = formArea.getByRole("textbox", { name: "Your answer" });
+    const prompt = formArea.getByText(/ = \?$/);
+    await expect(prompt).toHaveText("6 - 6 = ?");
+    await expect(input).toBeFocused();
+
+    await page.keyboard.press("Space");
+    await expect(input).toHaveValue(" ");
+    await page.keyboard.press("Enter");
+    await expect(prompt).toHaveText("6 - 6 = ?");
+    await expect(score).toHaveText("0");
+    await expect(streak).toHaveText(/Streak\s*0/);
+    await expect(progress).toHaveText("0/10");
+
+    await page.keyboard.press("Backspace");
+    await page.keyboard.press("0");
+    await expect(input).toHaveValue("0");
+    await page.keyboard.press("Enter");
+    await expect(prompt).toHaveText("9 - 3 = ?");
+    await expect(input).toHaveValue("");
+    await expect(score).toHaveText(/^[1-9]\d*$/);
+    await expect(streak).toHaveText(/Streak\s*1/);
+    await expect(progress).toHaveText("1/10");
+  });
+}
+
 test("Factor Finder validates a complete answer and announces it", async ({ page }, info) => {
   await visit(page, "/tools/factor-finder");
   const target = Number(
