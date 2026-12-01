@@ -722,7 +722,7 @@
     } else {
       loadLocalDraft();
       // Keep the original storage bytes until the editor content actually changes.
-      lastSavedContent = localDraft;
+      if (!draftLoadFailed) lastSavedContent = localDraft;
       localBaseline = editorSnapshot();
       ready = true;
     }

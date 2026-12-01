@@ -338,6 +338,22 @@ test("failed replacement preserves raw draft bytes and an editor save failure pr
   expect(await rawDraft(editor)).toBe(original);
 });
 
+test("confirming a blank set replaces a damaged local draft", async ({ page }) => {
+  await visit(page, editorPath);
+  await page.evaluate((key) => localStorage.setItem(key, "{"), draftKey);
+  await page.reload();
+
+  const warning = page.getByText("Your saved draft could not be read.", { exact: false });
+  await expect(warning).toBeVisible();
+  expect(await rawDraft(page)).toBe("{");
+  await page.getByRole("button", { name: "start a blank set", exact: true }).click();
+  await page.getByRole("button", { name: "Start blank set", exact: true }).click();
+  await expect(saved(page)).toBeVisible();
+  expect(await draft(page)).toMatchObject({ questions: [] });
+  await page.reload();
+  await expect(warning).toHaveCount(0);
+});
+
 test("custom print settings count as a draft and opening the editor preserves its legacy bytes", async ({
   page: author,
   recipient
