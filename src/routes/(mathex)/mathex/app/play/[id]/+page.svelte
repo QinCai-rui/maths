@@ -577,6 +577,10 @@
                 <div>
                   {#if currentQuestion.requireAllSolutionGroups}
                     {@const hasMultipleParts = currentQuestion.answerGroups.length > 1}
+                    {@const sharedAnswerTypes =
+                      hasMultipleParts && !currentQuestion.solutionOrderMatters
+                        ? [...new Set(currentQuestion.answerGroups.flat())]
+                        : null}
                     <div
                       class="grid gap-4"
                       role={hasMultipleParts ? "group" : undefined}
@@ -591,11 +595,15 @@
                         </p>
                       {/if}
                       {#each currentQuestion.answerGroups as answerGroup, index}
+                        {@const inputTypes = sharedAnswerTypes ?? answerGroup}
+                        {@const useTextInput = sharedAnswerTypes
+                          ? sharedAnswerTypes.includes("text")
+                          : answerGroup.length === 1 && answerGroup[0] === "text"}
                         <div class="grid gap-1.5">
                           <Label for={`answer-${index}`}>Answer {index + 1}</Label>
-                          {#if answerGroup.length === 1 && answerGroup[0] === "number"}
+                          {#if inputTypes.length === 1 && inputTypes[0] === "number"}
                             <NumberAnswer id={`answer-${index}`} bind:answer={answers[index]} />
-                          {:else if answerGroup.length === 1 && answerGroup[0] === "text"}
+                          {:else if useTextInput}
                             <TextAnswer id={`answer-${index}`} bind:answer={answers[index]} />
                           {:else}
                             <ExpressionAnswer id={`answer-${index}`} bind:answer={answers[index]} />

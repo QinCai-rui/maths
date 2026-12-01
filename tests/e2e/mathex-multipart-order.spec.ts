@@ -2,11 +2,11 @@ import { expect, test, visit } from "./fixtures";
 
 test("players see the answer order for required multipart questions", async ({ page: player, context }) => {
   const multipartQuestion = {
-    contents: "<p>Name the two colours.</p>",
+    contents: "<p>Give two plus two, then name a shade of red.</p>",
     solutions: [
-      { type: "text", value: "red", group: 0 },
-      { type: "text", value: "scarlet", group: 0 },
-      { type: "text", value: "blue", group: 1 }
+      { type: "number", value: 4, group: 0 },
+      { type: "text", value: "red", group: 1 },
+      { type: "text", value: "scarlet", group: 1 }
     ],
     allowEquivalent: true,
     requireAllSolutionGroups: true,
@@ -18,7 +18,7 @@ test("players see the answer order for required multipart questions", async ({ p
     {
       ...multipartQuestion,
       contents: "<p>Name a shade of red.</p>",
-      solutions: multipartQuestion.solutions.slice(0, 2),
+      solutions: multipartQuestion.solutions.slice(1),
       solutionOrderMatters: true
     }
   ];
@@ -52,14 +52,22 @@ test("players see the answer order for required multipart questions", async ({ p
   const ordered = "Answer the parts in the order given";
   await expect(parts.getByText(unordered, { exact: true })).toBeVisible();
   await expect(parts).toHaveAccessibleDescription(unordered);
-  await parts.getByRole("textbox", { name: "Answer 1", exact: true }).fill("blue");
-  await parts.getByRole("textbox", { name: "Answer 2", exact: true }).fill("scarlet");
+  const first = parts.getByRole("textbox", { name: "Answer 1", exact: true });
+  const second = parts.getByRole("textbox", { name: "Answer 2", exact: true });
+  await expect(first).toHaveAttribute("placeholder", "Type your answer");
+  await first.fill("scarlet");
+  await second.fill("4");
   await lockIn.click();
 
   await expect(parts.getByText(ordered, { exact: true })).toBeVisible();
   await expect(parts).toHaveAccessibleDescription(ordered);
-  await parts.getByRole("textbox", { name: "Answer 1", exact: true }).fill("scarlet");
-  await parts.getByRole("textbox", { name: "Answer 2", exact: true }).fill("blue");
+  await first.fill("scarlet");
+  await second.fill("4");
+  await lockIn.click();
+  await expect(player.getByText("Wrong!", { exact: true })).toBeVisible();
+  await expect(parts).toHaveAccessibleDescription(ordered);
+  await first.fill("4");
+  await second.fill("scarlet");
   await lockIn.click();
 
   await expect(player.getByText("Name a shade of red.", { exact: true })).toBeVisible();
