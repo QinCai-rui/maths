@@ -10,6 +10,8 @@ export interface TextStyle {
   strike?: boolean;
   link?: string;
   color?: string;
+  /** Keep spaces in literal text instead of treating them as line breaks or collapsible glue. */
+  preserveSpaces?: boolean;
 }
 
 /** Size of a typeset formula in ems of the math font, measured from its SVG viewBox. */
@@ -84,7 +86,8 @@ export function sameStyle(a: TextStyle, b: TextStyle) {
     !!a.underline === !!b.underline &&
     !!a.strike === !!b.strike &&
     a.link === b.link &&
-    a.color === b.color
+    a.color === b.color &&
+    !!a.preserveSpaces === !!b.preserveSpaces
   );
 }
 
@@ -118,6 +121,8 @@ function words(atoms: Atom[], size: number, measure: Measure) {
         ascent: atom.box.ascent * em,
         descent: atom.box.descent * em
       });
+    } else if (atom.style.preserveSpaces) {
+      push({ kind: "text", text: atom.text, style: atom.style, width: measure(atom.text, atom.style, size) });
     } else {
       // Only collapsible HTML whitespace breaks lines; a non-breaking space stays inside the word.
       for (const part of atom.text.split(/([ \t\n\r\f]+)/)) {

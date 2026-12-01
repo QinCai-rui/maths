@@ -1,7 +1,7 @@
 // Turns stored Quill HTML into printable blocks: paragraphs (with list and quote context)
 // made of styled words and inline maths, and images on their own line.
 
-import { parseStoredMath } from "../content";
+import { escapeMathForHtml, parseStoredMath, storedMathMatches } from "../content";
 import type { Atom, TextStyle } from "./layout";
 
 export type Block =
@@ -90,8 +90,8 @@ export function listMarkers(list: Element) {
 function textTokens(value: string, style: TextStyle): Token[] {
   const tokens: Token[] = [];
   let offset = 0;
-  for (const match of value.matchAll(/\$\$([\s\S]+?)\$\$/g)) {
-    const index = match.index || 0;
+  for (const match of storedMathMatches(value)) {
+    const index = match.index;
     if (index > offset) tokens.push({ type: "text", text: value.slice(offset, index), style });
     const { latex, scale } = parseStoredMath(match[1]);
     if (latex.trim()) tokens.push({ type: "math", latex, scale, style });
@@ -131,7 +131,7 @@ function hasContent(atoms: Atom[]) {
 }
 
 export function parseBlocks(html: string): Block[] {
-  const doc = new DOMParser().parseFromString(html || "", "text/html");
+  const doc = new DOMParser().parseFromString(escapeMathForHtml(html || ""), "text/html");
   const blocks: Block[] = [];
 
   const pushTokens = (

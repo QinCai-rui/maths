@@ -166,14 +166,14 @@ export interface CollaborativeSetClientToServerEvents {
   acquireLock: (input: unknown, callback?: OperationAck) => void;
   refreshLock: (input: unknown, callback?: OperationAck) => void;
   releaseLock: (input: unknown, callback?: OperationAck) => void;
-  updateQuestion: (input: unknown, callback?: OperationAck) => void;
+  updateQuestion: (input: unknown, callback: OperationAck) => void;
   updateMetadata: (input: unknown, callback?: OperationAck) => void;
   updatePdfOptions: (input: unknown, callback?: OperationAck) => void;
   addQuestion: (input: unknown, callback?: OperationAck) => void;
   duplicateQuestion: (input: unknown, callback?: OperationAck) => void;
   moveQuestion: (input: unknown, callback?: OperationAck) => void;
   deleteQuestion: (input: unknown, callback?: OperationAck) => void;
-  applyClientHistory: (input: unknown, callback?: OperationAck) => void;
+  applyClientHistory: (input: unknown, callback: OperationAck) => void;
   endSession: (callback?: OperationAck) => void;
   deleteSession: (callback?: OperationAck) => void;
   createAgentToken: (input: unknown, callback: (result: CreateAgentTokenResult) => void) => void;

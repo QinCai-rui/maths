@@ -3,6 +3,7 @@
   import Calculator from "#lib/mathex/Calculator.svelte";
   import RankBadge from "#lib/mathex/RankBadge.svelte";
   import SketchPad from "#lib/mathex/SketchPad.svelte";
+  import { ONLINE_STANDINGS_RULE, tiedScores } from "#lib/mathex/room-state.js";
   import { DEFAULT_ROOM_SETTINGS, type ChatMessage } from "#lib/mathex/schemas.js";
   import {
     Calculator as CalculatorIcon,
@@ -46,7 +47,6 @@
   import { Confetti } from "svelte-confetti";
   let confetti = $state(false);
 
-  import DOMPurify from "dompurify";
   import { renderMath } from "#lib/mathex/content.js";
   const reduceMotion = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -110,7 +110,7 @@
     kicked = true;
     gameState = "kicked";
     running = false;
-    skipConfirmOpen = false;
+    skipQuestionNumber = null;
     try {
       localStorage.removeItem(sessionKey);
     } catch {
@@ -130,7 +130,9 @@
   });
 
   $effect(() => {
-    const reportVisibility = () => socket.emit("visibilityChange", document.hidden);
+    const reportVisibility = () => {
+      if (gameState !== "finished") socket.emit("visibilityChange", document.hidden);
+    };
     document.addEventListener("visibilitychange", reportVisibility);
     return () => document.removeEventListener("visibilitychange", reportVisibility);
   });
@@ -143,6 +145,7 @@
   let running: number | false = $state(false);
   let runningDuration = $state(16000);
   let runningVisible = $state(0);
+  let skippedQuestion: number | undefined = $state(undefined);
   let answerFeedback: "correct" | "wrong" | null = $state(null);
   let currentQuestion: {
     number: number;
@@ -197,7 +200,7 @@
   socket.on("gameFinish", () => {
     gameState = "finished";
     running = false;
-    skipConfirmOpen = false;
+    skipQuestionNumber = null;
     clearInterval(progressInterval);
     sketchOpen = false;
     calcOpen = false;
@@ -208,20 +211,20 @@
     clearTimeout(confettiTimer);
     confettiTimer = setTimeout(() => (confetti = false), 6000);
   });
-  let skipConfirmOpen = $state(false);
+  let skipQuestionNumber = $state<number | null>(null);
 
   socket.on(
     "newQuestion",
     (content, answerGroups, requireAllSolutionGroups, solutionOrderMatters, questionNumber, skippable) => {
       submittingAnswer = false;
       clearTimeout(answerTimer);
-      skipConfirmOpen = false;
+      skipQuestionNumber = null;
       answer = null;
       answers = answerGroups.map(() => null);
       answerFeedback = null;
       currentQuestion = {
         number: questionNumber,
-        content: DOMPurify.sanitize(content),
+        content,
         answerGroups,
         requireAllSolutionGroups,
         solutionOrderMatters,
@@ -230,10 +233,13 @@
       running = false;
     }
   );
-  socket.on("running", (durationMs: number) => {
+  socket.on("running", (durationMs, skippedQuestionNumber) => {
     answerFeedback = null;
+    skippedQuestion = skippedQuestionNumber;
+    if (skippedQuestionNumber !== undefined) skipQuestionNumber = null;
     running = Date.now();
-    runningDuration = durationMs;
+    runningDuration = Math.max(1, durationMs);
+    runningVisible = 0;
     clearInterval(progressInterval);
     progressInterval = setInterval(() => {
       if (running) runningVisible = ((Date.now() - running) / runningDuration) * 100;
@@ -255,6 +261,7 @@
 
   let leaderboard: LeaderboardEntry[] = $state([]);
   socket.on("leaderboard", (data) => (leaderboard = data));
+  const tiedCorrectCounts = $derived(tiedScores(leaderboard));
   let settings = $state({ ...DEFAULT_ROOM_SETTINGS });
   let endsAt = $state<number | null>(null);
   let panel = $state<"standings" | "chat" | null>(null);
@@ -355,12 +362,13 @@
   }
 
   function confirmSkip() {
-    skipConfirmOpen = true;
+    skipQuestionNumber = currentQuestion.number;
   }
 
   function executeSkip() {
-    skipConfirmOpen = false;
-    socket.emit("skip");
+    if (skipQuestionNumber === null) return;
+    socket.emit("skip", skipQuestionNumber);
+    skipQuestionNumber = null;
   }
 </script>
 
@@ -370,7 +378,7 @@
   </div>
 {/if}
 
-<AlertDialog.Root bind:open={skipConfirmOpen}>
+<AlertDialog.Root open={skipQuestionNumber !== null} onOpenChange={(open) => !open && (skipQuestionNumber = null)}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>Skip this question?</AlertDialog.Title>
@@ -385,6 +393,12 @@
   </AlertDialog.Content>
 </AlertDialog.Root>
 
+{#snippet scoreReached(entry: LeaderboardEntry)}
+  {#if entry.scoreReachedMs != null && tiedCorrectCounts.has(entry.correctCount)}
+    <div class="text-xs text-muted-foreground">Time score reached: {(entry.scoreReachedMs / 1000).toFixed(3)}s</div>
+  {/if}
+{/snippet}
+
 {#snippet standingsRow(entry: LeaderboardEntry, self: boolean)}
   <div
     data-self={self ? "" : undefined}
@@ -392,7 +406,11 @@
   >
     <span class="w-6 shrink-0 font-semibold">{entry.rank}</span><span class="min-w-0 flex-1 truncate font-medium"
       >{entry.name}</span
-    ><span class="shrink-0 tabular-nums">{entry.correctCount}/{entry.totalQuestions}</span>
+    >
+    <div class="shrink-0 text-right tabular-nums">
+      <div>{entry.correctCount}/{entry.totalQuestions}</div>
+      {@render scoreReached(entry)}
+    </div>
   </div>
 {/snippet}
 
@@ -459,6 +477,7 @@
       </span>
     </div>
   {:else if gameState === "started"}
+    {@const displayQuestionNumber = (running ? skippedQuestion : undefined) ?? currentQuestion.number}
     <div class="mx-auto w-full {panel ? 'max-w-6xl' : 'max-w-3xl'}">
       <header class="mathex-panel flex items-center justify-between p-3.5 sm:p-4">
         <div class="flex items-center gap-3">
@@ -485,12 +504,12 @@
         </div>
         <div class="text-right">
           <p class="text-sm font-bold">
-            Question {currentQuestion.number}<span class="text-muted-foreground"> / {questionCount}</span>
+            Question {displayQuestionNumber}<span class="text-muted-foreground"> / {questionCount}</span>
           </p>
           <div class="mt-2 h-1.5 w-24 overflow-hidden rounded-full bg-muted">
             <div
               class="h-full rounded-full bg-primary"
-              style={`width: ${(currentQuestion.number / questionCount) * 100}%`}
+              style={`width: ${(displayQuestionNumber / questionCount) * 100}%`}
             ></div>
           </div>
         </div>
@@ -548,8 +567,13 @@
                 <Header size="h3" class="mt-1 text-3xl">Not correct</Header>
                 <p class="mt-2 text-sm text-muted-foreground">The question will reopen in a moment.</p>
               {:else}
-                <p class="mathex-kicker">Answer received</p>
-                <Header size="h3" class="mt-1">Checking your work...</Header>
+                {#if skippedQuestion !== undefined}
+                  <p class="mathex-kicker">Question skipped</p>
+                  <Header size="h3" class="mt-1">Runner is fetching your next question...</Header>
+                {:else}
+                  <p class="mathex-kicker">Answer received</p>
+                  <Header size="h3" class="mt-1">Checking your work...</Header>
+                {/if}
                 <div class="mt-4 flex items-center gap-3">
                   <LoaderCircle class="h-5 w-5 animate-spin text-primary" />
                   <Progress value={runningVisible} class="*:transition-none" />
@@ -576,13 +600,34 @@
               >
                 <div>
                   {#if currentQuestion.requireAllSolutionGroups}
-                    <div class="grid gap-4">
+                    {@const hasMultipleParts = currentQuestion.answerGroups.length > 1}
+                    {@const sharedAnswerTypes =
+                      hasMultipleParts && !currentQuestion.solutionOrderMatters
+                        ? [...new Set(currentQuestion.answerGroups.flat())]
+                        : null}
+                    <div
+                      class="grid gap-4"
+                      role={hasMultipleParts ? "group" : undefined}
+                      aria-label={hasMultipleParts ? "Answer parts" : undefined}
+                      aria-describedby={hasMultipleParts ? "answer-part-order" : undefined}
+                    >
+                      {#if hasMultipleParts}
+                        <p id="answer-part-order" class="text-sm font-medium">
+                          {currentQuestion.solutionOrderMatters
+                            ? "Answer the parts in the order given"
+                            : "Answer the parts in any order"}
+                        </p>
+                      {/if}
                       {#each currentQuestion.answerGroups as answerGroup, index}
+                        {@const inputTypes = sharedAnswerTypes ?? answerGroup}
+                        {@const useTextInput = sharedAnswerTypes
+                          ? sharedAnswerTypes.includes("text")
+                          : answerGroup.length === 1 && answerGroup[0] === "text"}
                         <div class="grid gap-1.5">
                           <Label for={`answer-${index}`}>Answer {index + 1}</Label>
-                          {#if answerGroup.length === 1 && answerGroup[0] === "number"}
+                          {#if inputTypes.length === 1 && inputTypes[0] === "number"}
                             <NumberAnswer id={`answer-${index}`} bind:answer={answers[index]} />
-                          {:else if answerGroup.length === 1 && answerGroup[0] === "text"}
+                          {:else if useTextInput}
                             <TextAnswer id={`answer-${index}`} bind:answer={answers[index]} />
                           {:else}
                             <ExpressionAnswer id={`answer-${index}`} bind:answer={answers[index]} />
@@ -625,7 +670,7 @@
           {@const self = leaderboard.find((entry) => entry.playerId === publicPlayerId)}
           <aside class="mathex-panel mt-4 p-4" aria-label="Live standings">
             <h2 class="font-semibold">Live standings</h2>
-            <p class="mt-1 text-xs text-muted-foreground">Correct answers first, then elapsed time.</p>
+            <p class="mt-1 text-xs text-muted-foreground">{ONLINE_STANDINGS_RULE}</p>
             <div class="relative mt-3">
               {#if self && selfPinned}<div
                   class="absolute inset-x-0 z-10 {selfPinned === 'top' ? 'top-0' : 'bottom-0'}"
@@ -700,11 +745,12 @@
             <div class="mt-4 inline-flex items-center gap-2 rounded-lg bg-primary/10 px-4 py-2">
               <span class="text-lg font-bold text-primary">#{myEntry.rank}</span>
               <span class="text-sm text-muted-foreground">
-                &middot; {myEntry.totalMs !== null ? msToMinutesAndSeconds(myEntry.totalMs) : "DNF"} &middot;
+                &middot; {myEntry.totalMs !== null ? `Finish time: ${msToMinutesAndSeconds(myEntry.totalMs)}` : "DNF"} &middot;
                 {myEntry.correctCount}/{myEntry.totalQuestions} correct
               </span>
             </div>
           {/if}
+          <p class="mt-4 text-xs text-muted-foreground">{ONLINE_STANDINGS_RULE}</p>
           <div class="mt-4 flex flex-col gap-1.5 text-left">
             {#each leaderboard as entry (entry.playerId)}
               <div
@@ -716,10 +762,13 @@
                 <span class="truncate text-sm font-medium {entry.playerId === publicPlayerId ? 'text-primary' : ''}"
                   >{entry.name}</span
                 >
-                <span class="ml-auto shrink-0 text-xs text-muted-foreground">
-                  {entry.totalMs !== null ? msToMinutesAndSeconds(entry.totalMs) : "Not started"} &middot; {entry.correctCount}/{entry.totalQuestions}
-                  correct
-                </span>
+                <div class="ml-auto shrink-0 text-right text-xs text-muted-foreground">
+                  <div>{entry.correctCount}/{entry.totalQuestions} correct</div>
+                  <div>
+                    {entry.totalMs !== null ? `Finish time: ${msToMinutesAndSeconds(entry.totalMs)}` : "Not started"}
+                  </div>
+                  {@render scoreReached(entry)}
+                </div>
               </div>
             {/each}
           </div>
