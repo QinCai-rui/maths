@@ -10,7 +10,6 @@
   import { toast } from "svelte-sonner";
   import { copyText } from "#lib/utils.js";
   import { QuestionSet } from "#lib/mathex/schemas.js";
-  import { escapeMathForHtml, parseStoredMath, storedMathMatches, stripTags } from "#lib/mathex/content.js";
   import { pdfOptionIssues, questionIssues } from "#lib/mathex/set-issues.js";
   import type {
     CollaborativeQuestionValue,
@@ -24,6 +23,7 @@
     QuestionLock
   } from "#lib/mathex/collaborative-set.schemas.js";
   import type { SetShareClientToServerEvents, SetShareServerToClientEvents } from "#lib/mathex/set-share.schemas.js";
+  import { escapeMathForHtml, parseStoredMath, storedMathMatches, stripTags } from "#lib/mathex/content.js";
   import QuestionSheet from "./QuestionSheet.svelte";
   import RichText from "./RichText.svelte";
   import ProofSlip from "./ProofSlip.svelte";
