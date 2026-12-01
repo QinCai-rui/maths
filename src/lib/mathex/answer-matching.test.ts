@@ -68,6 +68,21 @@ describe("expression answers", () => {
   });
 });
 
+describe("stored questions with no solutions", () => {
+  test("rejects submissions in single-answer mode", () => {
+    const q = question({ solutions: [] });
+    expect(checkSolution([], q)).toBe(false);
+    expect(checkSolution("4", q)).toBe(false);
+  });
+
+  for (const solutionOrderMatters of [false, true]) {
+    test(`rejects an empty ${solutionOrderMatters ? "ordered" : "unordered"} multipart submission`, () => {
+      const q = question({ solutions: [], requireAllSolutionGroups: true, solutionOrderMatters });
+      expect(checkSolution([], q)).toBe(false);
+    });
+  }
+});
+
 describe("grouped answers", () => {
   test("accepts a complete unordered assignment", () => {
     const q = question({

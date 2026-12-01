@@ -21,6 +21,7 @@ import {
   type Room,
   type LogEntry,
   type SolutionType,
+  missingRoomSolutionError,
   RoomName,
   Question
 } from "../lib/mathex/schemas";
@@ -102,6 +103,11 @@ export const createWSServer = (base: ServerInstance) => {
       }
       const roomName = parsedName.data;
       const roomQuestions = parsedQuestions.data;
+      const error = missingRoomSolutionError(roomQuestions);
+      if (error) {
+        socket.emit("error", error);
+        return;
+      }
       const clampedTime = Number.isFinite(runningTimeMs) ? Math.min(Math.max(runningTimeMs, 1000), 60000) : 16000;
 
       let roomId = "";
@@ -448,12 +454,13 @@ export const createWSServer = (base: ServerInstance) => {
       if (String(answer).length > 10000) return;
       const player = socket.data;
       const questionNumber = player.currentQuestion;
-      const attemptValid = () => canFinishAnswer(room, player, questionNumber);
+      // Keep the existing settlement delay, including the former verdict preview.
+      const settleDelay = room.runningTimeMs + 900;
 
-      const currentQuestion = room.questions[socket.data.currentQuestion - 1];
-      socket.data.isRunning = true;
-      socket.data.runningUntil = Date.now() + room.runningTimeMs;
-      emitToPlayer(room, socket.data, "running", room.runningTimeMs);
+      const currentQuestion = room.questions[questionNumber - 1];
+      player.isRunning = true;
+      player.runningUntil = Date.now() + settleDelay;
+      emitToPlayer(room, player, "running", settleDelay);
 
       const submitLog: LogEntry = {
         timestamp: Date.now(),
@@ -470,91 +477,84 @@ export const createWSServer = (base: ServerInstance) => {
       const isCorrect = checkSolution(answer, currentQuestion);
       const decidedAt = Date.now();
       later(() => {
-        if (!attemptValid()) return;
-        emitToPlayer(room, player, "answerResult", isCorrect);
-        player.runningUntil = Date.now() + 900;
-
-        // Let the player see the outcome before presenting the next action.
-        later(() => {
-          if (!attemptValid()) return;
-          socket.data = player;
-          if (isCorrect) {
-            player.correctCount++;
-            player.questionsCompleted++;
-            player.correctReachedAtMs = decidedAt;
-            emitToPlayer(room, player, "alert", "success", "Correct!");
-            const correctLog: LogEntry = {
-              timestamp: decidedAt,
-              playerName: socket.data.name || "Unknown",
-              playerId: player.playerId!,
-              type: "correct",
-              questionNumber: socket.data.currentQuestion
-            };
-            room.logs.push(correctLog);
-            saveRoom(room);
-            roomManageNamespace.emit("log", correctLog);
-            if (room.settings.endOnPerfectScore && player.correctCount === room.questions.length) {
+        if (!canFinishAnswer(room, player, questionNumber)) return;
+        player.isRunning = false;
+        player.runningUntil = null;
+        if (isCorrect) {
+          player.correctCount++;
+          player.questionsCompleted++;
+          player.correctReachedAtMs = decidedAt;
+          const correctLog: LogEntry = {
+            timestamp: decidedAt,
+            playerName: player.name || "Unknown",
+            playerId: player.playerId!,
+            type: "correct",
+            questionNumber
+          };
+          room.logs.push(correctLog);
+          if (room.settings.endOnPerfectScore && player.correctCount === room.questions.length) {
+            finishRoom(room, `${player.name} answered every question correctly. The game has finished.`, () => {
+              roomManageNamespace.emit("log", correctLog);
+              emitToPlayer(room, player, "answerResult", true);
               emitToPlayer(room, player, "confetti");
-              finishRoom(room, `${player.name} answered every question correctly. The game has finished.`);
-              return;
-            }
-            if (socket.data.currentQuestion >= room.questions.length) {
-              recordPlayerFinish(room, player);
-              emitToPlayer(room, player, "alert", "success", "You have completed the questions!");
-              emitToPlayer(room, player, "gameFinish");
-              emitToPlayer(room, player, "confetti");
-              emitToPlayer(room, player, "leaderboard", playerLeaderboard(room));
-              publishLeaderboard(room);
-              roomManageNamespace.emit("alert", "info", `${socket.data.name} has finished all questions!`);
-              const finishLog: LogEntry = {
-                timestamp: Date.now(),
-                playerName: socket.data.name || "Unknown",
-                playerId: player.playerId!,
-                type: "finished",
-                questionNumber: socket.data.currentQuestion
-              };
-              room.logs.push(finishLog);
-              saveRoom(room);
-              roomManageNamespace.emit("log", finishLog);
-              roomManageNamespace.emit("leaderboard", buildLeaderboard(room));
-            } else {
-              socket.data.currentQuestion++;
-              saveRoom(room);
-              const nextQuestion = room.questions[socket.data.currentQuestion - 1];
-              emitToPlayer(
-                room,
-                player,
-                "newQuestion",
-                nextQuestion.contents,
-                answerGroups(nextQuestion),
-                nextQuestion.requireAllSolutionGroups,
-                nextQuestion.solutionOrderMatters,
-                socket.data.currentQuestion,
-                nextQuestion.skippable
-              );
-            }
-            io.of(`/manage-${room.id}`).emit("playerData", getPlayers(room));
-            publishLeaderboard(room);
-          } else {
-            emitToPlayer(room, player, "alert", "error", "Wrong!");
-            const wrongLog: LogEntry = {
-              timestamp: Date.now(),
-              playerName: socket.data.name || "Unknown",
-              playerId: player.playerId!,
-              type: "wrong",
-              questionNumber: socket.data.currentQuestion,
-              detail: String(answer)
-            };
-            room.logs.push(wrongLog);
-            saveRoom(room);
-            roomManageNamespace.emit("log", wrongLog);
+            });
+            return;
           }
-          emitToPlayer(room, player, "stopRunning");
-          socket.data.isRunning = false;
-          socket.data.runningUntil = null;
+          let finishLog: LogEntry | undefined;
+          let visibilityLog: LogEntry | null = null;
+          if (questionNumber === room.questions.length) {
+            player.finishingTime = Date.now();
+            finishLog = { ...correctLog, timestamp: player.finishingTime, type: "finished" };
+            room.logs.push(finishLog);
+            visibilityLog = closeAwayInterval(player, player.finishingTime, "finished");
+            if (visibilityLog) room.logs.push(visibilityLog);
+          } else {
+            player.currentQuestion++;
+          }
           saveRoom(room);
-        }, 900);
-      }, room.runningTimeMs);
+          roomManageNamespace.emit("log", correctLog);
+          emitToPlayer(room, player, "answerResult", true);
+          if (finishLog) {
+            roomManageNamespace.emit("log", finishLog);
+            if (visibilityLog) roomManageNamespace.emit("log", visibilityLog);
+            emitToPlayer(room, player, "gameFinish");
+            emitToPlayer(room, player, "confetti");
+            if (!room.settings.showLeaderboard) emitToPlayer(room, player, "leaderboard", playerLeaderboard(room));
+            roomManageNamespace.emit("alert", "info", `${player.name} has finished all questions!`);
+          } else {
+            emitToPlayer(room, player, "alert", "success", "Correct!");
+            const nextQuestion = room.questions[player.currentQuestion - 1];
+            emitToPlayer(
+              room,
+              player,
+              "newQuestion",
+              nextQuestion.contents,
+              answerGroups(nextQuestion),
+              nextQuestion.requireAllSolutionGroups,
+              nextQuestion.solutionOrderMatters,
+              player.currentQuestion,
+              nextQuestion.skippable
+            );
+          }
+          io.of(`/manage-${room.id}`).emit("playerData", getPlayers(room));
+          publishLeaderboard(room);
+        } else {
+          const wrongLog: LogEntry = {
+            timestamp: Date.now(),
+            playerName: player.name || "Unknown",
+            playerId: player.playerId!,
+            type: "wrong",
+            questionNumber,
+            detail: String(answer)
+          };
+          room.logs.push(wrongLog);
+          saveRoom(room);
+          emitToPlayer(room, player, "answerResult", false);
+          emitToPlayer(room, player, "alert", "error", "Wrong!");
+          roomManageNamespace.emit("log", wrongLog);
+        }
+        emitToPlayer(room, player, "stopRunning");
+      }, settleDelay);
     });
     socket.on("skip", (expectedQuestion) => {
       if (!Number.isInteger(expectedQuestion) || expectedQuestion !== socket.data.currentQuestion) {
@@ -565,7 +565,8 @@ export const createWSServer = (base: ServerInstance) => {
       if (!canPlay(room, socket.data)) return;
 
       const currentQuestion = room.questions[expectedQuestion - 1];
-      if (!currentQuestion?.skippable) return;
+      // A legacy room may contain a question that cannot be marked at all.
+      if (!currentQuestion || (!currentQuestion.skippable && currentQuestion.solutions.length > 0)) return;
 
       const player = socket.data;
       const skippedAt = Date.now();
@@ -736,12 +737,6 @@ export const createWSServer = (base: ServerInstance) => {
     io.of(`/manage-${room.id}`).emit("log", entry);
   }
 
-  function recordPlayerFinish(room: Room, player: RoomSocketData) {
-    player.finishingTime = Date.now();
-    const log = closeAwayInterval(player, player.finishingTime, "finished");
-    if (log) appendLog(room, log);
-  }
-
   function publishPlayers(room: Room) {
     io.of(`/manage-${room.id}`).emit("playerData", getPlayers(room));
   }
@@ -825,7 +820,7 @@ export const createWSServer = (base: ServerInstance) => {
     skipTimers.set(player, timer);
   }
 
-  function finishRoom(room: Room, message: string) {
+  function finishRoom(room: Room, message: string, afterSave?: () => void) {
     if (room.state !== "started") return;
     clearEndTimer(room.id);
     const now = Date.now();
@@ -845,6 +840,7 @@ export const createWSServer = (base: ServerInstance) => {
       clearSkipTrip(player);
     }
     saveRoom(room);
+    afterSave?.();
     const roomManageNamespace = io.of(`/manage-${room.id}`);
     for (const log of visibilityLogs) roomManageNamespace.emit("log", log);
     emitToMembers(room, "alert", "info", message);
