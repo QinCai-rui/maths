@@ -41,7 +41,7 @@ export const FONT_FILES = [
   { file: "HankenGrotesk-Semibold.ttf", family: SANS_FACE, weight: "600", style: "normal" }
 ] as const;
 
-const PDF_FONTS = {
+export const PDF_FONTS = {
   Serif: {
     normal: "SourceSerif4-Regular.ttf",
     bold: "SourceSerif4-Semibold.ttf",
@@ -618,7 +618,8 @@ export async function answerKeyRows(
       if (groupIndex === 0) firstAscent = lines[0].ascent;
       if (labelled) answer.push(labelNode(partName(groupIndex), smallSize, ACCENT, [0, groupIndex ? 0 : 1, 0, 1]));
       answer.push({
-        stack: lines.map((line) => lineNode(line, size)),
+        // Keep each line's text and maths columns on one page, while letting long answers flow.
+        stack: lines.map((line) => ({ ...lineNode(line, size), unbreakable: true })),
         margin: [0, 0, 0, groupIndex < groups.length - 1 ? size * 0.45 : 0]
       });
     }
@@ -657,9 +658,7 @@ export async function answerKeyRows(
   return rows;
 }
 
-export async function downloadAnswerSet(set: QuestionSetValue) {
-  const pdfMake = await loadPdfMake();
-  const measure = createMeasure();
+export async function answerKeyDocument(set: QuestionSetValue, measure: Measure) {
   const size = set.pdfOptions.answerTextSize;
   const margin = mm(18);
   const contentWidth = mm(G.pageWidthMm) - 2 * margin;
@@ -671,47 +670,52 @@ export async function downloadAnswerSet(set: QuestionSetValue) {
   const header = ["No.", "Answer", "Marking notes"].map((text) => labelNode(text, 7, "#555555"));
   const rows = [header, ...(await answerKeyRows(set.questions, answerWidth, size, measure))];
 
-  await pdfMake
-    .createPdf({
-      pageSize: "A4",
-      pageMargins: [margin, margin, margin, margin + 6],
-      info: { title: `${title} — answer key`, creator: "Mathex" },
-      defaultStyle: { font: "Serif", fontSize: size, color: INK },
-      footer: (currentPage: number, pageCount: number) => ({
-        columns: [
-          { text: `${fitText(title, { family: "sans" }, 7.5, contentWidth * 0.7, measure)} · Answer key`, width: "*" },
-          { text: `${currentPage} / ${pageCount}`, width: "auto" }
-        ],
+  return {
+    pageSize: "A4",
+    pageMargins: [margin, margin, margin, margin + 6],
+    info: { title: `${title} — answer key`, creator: "Mathex" },
+    defaultStyle: { font: "Serif", fontSize: size, color: INK },
+    footer: (currentPage: number, pageCount: number) => ({
+      columns: [
+        { text: `${fitText(title, { family: "sans" }, 7.5, contentWidth * 0.7, measure)} · Answer key`, width: "*" },
+        { text: `${currentPage} / ${pageCount}`, width: "auto" }
+      ],
+      font: "Sans",
+      fontSize: 7.5,
+      color: MUTED,
+      margin: [margin, 20, margin, 0]
+    }),
+    content: [
+      labelNode("Answer key", 8, ACCENT, [0, 0, 0, 4]),
+      { text: title, bold: true, fontSize: 20, lineHeight: 1, margin: [0, 0, 0, 3] },
+      {
+        text: `${set.questions.length} question${set.questions.length === 1 ? "" : "s"}`,
         font: "Sans",
-        fontSize: 7.5,
-        color: MUTED,
-        margin: [margin, 20, margin, 0]
-      }),
-      content: [
-        labelNode("Answer key", 8, ACCENT, [0, 0, 0, 4]),
-        { text: title, bold: true, fontSize: 20, lineHeight: 1, margin: [0, 0, 0, 3] },
-        {
-          text: `${set.questions.length} question${set.questions.length === 1 ? "" : "s"}`,
-          font: "Sans",
-          fontSize: 9,
-          color: "#666666",
-          margin: [0, 0, 0, 16]
-        },
-        {
-          table: { headerRows: 1, dontBreakRows: true, widths: [numberWidth, answerWidth, notesWidth], body: rows },
-          layout: {
-            hLineWidth: (line: number, node: { table: { body: unknown[] } }) =>
-              line === 0 ? 0 : line === 1 || line === node.table.body.length ? 0.8 : 0.4,
-            hLineColor: (line: number, node: { table: { body: unknown[] } }) =>
-              line === 1 || line === node.table.body.length ? "#2a2a2a" : "#d4d4d4",
-            vLineWidth: () => 0,
-            paddingLeft: (column: number) => paddings.left[column],
-            paddingRight: (column: number) => paddings.right[column],
-            paddingTop: (row: number) => (row === 0 ? 0 : 6),
-            paddingBottom: (row: number) => (row === 0 ? 4 : 6)
-          }
+        fontSize: 9,
+        color: "#666666",
+        margin: [0, 0, 0, 16]
+      },
+      {
+        // A question's answers or marking notes can be taller than a page.
+        table: { headerRows: 1, widths: [numberWidth, answerWidth, notesWidth], body: rows },
+        layout: {
+          hLineWidth: (line: number, node: { table: { body: unknown[] } }) =>
+            line === 0 ? 0 : line === 1 || line === node.table.body.length ? 0.8 : 0.4,
+          hLineColor: (line: number, node: { table: { body: unknown[] } }) =>
+            line === 1 || line === node.table.body.length ? "#2a2a2a" : "#d4d4d4",
+          vLineWidth: () => 0,
+          paddingLeft: (column: number) => paddings.left[column],
+          paddingRight: (column: number) => paddings.right[column],
+          paddingTop: (row: number) => (row === 0 ? 0 : 6),
+          paddingBottom: (row: number) => (row === 0 ? 4 : 6)
         }
-      ]
-    })
-    .download(filename(set.name, "answers"));
+      }
+    ]
+  };
+}
+
+export async function downloadAnswerSet(set: QuestionSetValue) {
+  const pdfMake = await loadPdfMake();
+  const document = await answerKeyDocument(set, createMeasure());
+  await pdfMake.createPdf(document).download(filename(set.name, "answers"));
 }

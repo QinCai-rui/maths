@@ -1,6 +1,7 @@
 // HTML print previews. They open in a popup, use the same fonts and slip geometry as the
 // PDF, render maths inline with KaTeX MathML, and shrink overflowing slips the same way.
 
+import { renderToString } from "katex";
 import { renderMath } from "../content";
 import { answerKeySolutions, markerNotes, partName } from "./answer-key";
 import { ANSWER_KEY_NOTES_WIDTH_PERCENT, SLIP_GEOMETRY as G } from "./geometry";
@@ -185,6 +186,15 @@ ${[1, 2, 3, 4, 5, 6, 7, 8].map((level) => `.content li[data-level="${level}"]::b
   );
 }
 
+function answerMath(latex: string) {
+  // Solutions already contain plain LaTeX, so `<` must go straight to KaTeX.
+  try {
+    return renderToString(latex, { output: "mathml", throwOnError: false, trust: false });
+  } catch {
+    return `<code class="text-destructive">${escapeHtml(latex)}</code>`;
+  }
+}
+
 function answerHtml(question: Item) {
   const { groups, expressionRule } = answerKeySolutions(question);
   const labelled = question.requireAllSolutionGroups && groups.length > 1;
@@ -193,7 +203,7 @@ function answerHtml(question: Item) {
       ? group
           .map((solution) => {
             if (solution.type === "text") return escapeHtml(solution.text);
-            const math = renderMath(`$$${solution.latex}$$`);
+            const math = answerMath(solution.latex);
             const spelling = solution.spelling ? ` <span class="spelling">${escapeHtml(solution.spelling)}</span>` : "";
             return math + spelling;
           })

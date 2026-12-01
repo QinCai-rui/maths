@@ -16,6 +16,18 @@ function solutionGroups(question: Item) {
   return [...groups.entries()].sort(([a], [b]) => a - b).map(([, solutions]) => solutions);
 }
 
+function storedSpelling(value: string) {
+  // JSON quotes and escapes keep the source unambiguous. Make whitespace that can be
+  // mistaken for a single interior space or lost at a line break visible as well.
+  const quoted = JSON.stringify(value);
+  return quoted.replace(/ +|[\p{White_Space}\u200b\ufeff]/gu, (whitespace, offset: number) => {
+    if (whitespace === " " && offset !== 1 && offset !== quoted.length - 2) return whitespace;
+    return Array.from(whitespace, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`).join(
+      ""
+    );
+  });
+}
+
 export function answerKeySolutions(question: Item) {
   const groups = solutionGroups(question).map((group) =>
     group.map((solution): AnswerKeySolution => {
@@ -23,15 +35,15 @@ export function answerKeySolutions(question: Item) {
       return {
         type: "math",
         latex: expressionToLatex(solution.value),
-        // Typeset math can insert spacing or hide literal syntax that exact marking requires.
-        spelling: question.allowEquivalent ? "" : `(as typed: ${JSON.stringify(solution.value)})`
+        // Typeset math can insert spacing or hide the syntax that was stored.
+        spelling: question.allowEquivalent ? "" : `(stored: ${storedSpelling(solution.value)})`
       };
     })
   );
   const expressionRule = question.solutions.some((solution) => solution.type === "expression")
     ? question.allowEquivalent
-      ? "Equivalent expressions accepted"
-      : "Exact expression required"
+      ? "For expressions: equivalent forms accepted"
+      : "For expressions: match the stored form without simplifying or reordering"
     : "";
   return { groups, expressionRule };
 }
