@@ -2,13 +2,18 @@ import { io } from "socket.io-client";
 import { physicalRosterKey } from "../../src/lib/mathex/physical.schemas";
 import { checkReflow, expect, test, visit } from "./fixtures";
 
-async function createEvent(baseURL: string, groups: string[], { longNames = false, questionCount = 3 } = {}) {
+async function createEvent(
+  baseURL: string,
+  groups: string[],
+  { longNames = false, questionCount = 3, autoFinishWhenComplete = false } = {}
+) {
   const creator = io(`${baseURL}/physical`);
   const pin = "123456";
   try {
     const result = await creator.timeout(5000).emitWithAck("createCompetition", {
       name: longNames ? "Mathex Grand Final and Inter-School Championship Practice Rehearsal" : "Live rehearsal",
       questionCount,
+      autoFinishWhenComplete,
       markerPin: pin,
       teams: groups.map((group, index) => ({
         name: `${String.fromCharCode(65 + index)} Team${longNames ? " with a long name that still needs to fit the board" : ""}`,
@@ -172,6 +177,42 @@ test("host, marker and projector stay in sync through a physical round", async (
   await expect(projectedB).toContainText("Done");
   await expect(scoreboard.getByRole("row", { name: /A Team/ })).toContainText("Ended at Q1");
   await Promise.all([checkReflow(host), checkReflow(marker), checkReflow(scoreboard)]);
+});
+
+test("withdrawing the last unfinished team finishes the physical round", async ({ page: host, context, baseURL }) => {
+  const { hostPath, code, pin } = await createEvent(baseURL!, ["", ""], {
+    questionCount: 1,
+    autoFinishWhenComplete: true
+  });
+  const marker = await context.newPage();
+  const scoreboard = await context.newPage();
+  await visit(host, hostPath);
+  await visit(marker, `/mathex/app/live/marker/${code}`);
+  await visit(scoreboard, `/mathex/app/live/scoreboard/${code}`);
+
+  await marker.getByRole("textbox", { name: "PIN" }).fill(pin);
+  await marker.getByRole("button", { name: "Open marker desk" }).click();
+  await marker.getByRole("button", { name: "Browse all teams" }).click();
+  await host.getByRole("button", { name: "Start round" }).click();
+  await marker.getByRole("button", { name: "Mark A Team correct" }).click();
+  const undo = marker.getByRole("button", { name: "Undo last mark for A Team" });
+  await expect(undo).toBeEnabled();
+  await expect(scoreboard.getByText("Round live", { exact: true })).toBeVisible();
+
+  await host.getByText("Setup", { exact: true }).click();
+  await host.getByRole("button", { name: "Remove B Team", exact: true }).click();
+  await host.getByRole("button", { name: "Confirm remove B Team" }).click();
+  await host.getByRole("button", { name: "Save teams" }).click();
+
+  await expect(host.getByText("The round is finished. Marks are locked.")).toBeVisible();
+  await expect(host.getByRole("button", { name: "Review and finish" })).toHaveCount(0);
+  await expect(undo).toBeDisabled();
+  const finalResults = scoreboard.getByText("Final results", { exact: true });
+  await expect(finalResults).toBeVisible();
+  await scoreboard.reload();
+  await expect(finalResults).toBeVisible();
+  await expect(scoreboard.getByRole("row", { name: /A Team/ })).toContainText("Done");
+  await expect(scoreboard.getByRole("rowheader", { name: "B Team" })).toHaveCount(0);
 });
 
 test("the server rejects stale rosters and unconfirmed removal of new marks", async ({ baseURL }) => {
