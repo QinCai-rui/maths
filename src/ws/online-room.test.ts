@@ -628,6 +628,8 @@ describe("physical auto-finish through real sockets", () => {
       expect(
         await call<PhysicalOperationResult>(host, "updateTeams", { ...roster, confirmedRemovals: [] })
       ).toMatchObject({ ok: false, error: expect.stringContaining("has marks") });
+    } else {
+      await Bun.sleep(10);
     }
 
     const confirmedRemovals = paused ? [birch.id] : [];
@@ -635,8 +637,25 @@ describe("physical auto-finish through real sockets", () => {
     const finished = await change(host, operation, input);
     expect(finished.state).toBe("finished");
     expect(finished.teams).toEqual([completed]);
-    expect(finished.elapsedMs).toBeGreaterThanOrEqual(marked.elapsedMs);
     if (paused) expect(finished.elapsedMs).toBe(paused.elapsedMs);
+    else expect(finished.elapsedMs).toBeGreaterThan(marked.elapsedMs);
+
+    const database = new Database(databasePath, { readonly: true });
+    try {
+      const row = database
+        .query<{ data: string }, [string]>("SELECT data FROM mathex_physical_competitions WHERE code = ?")
+        .get(code)!;
+      const persisted = JSON.parse(row.data);
+      expect(persisted).toMatchObject({
+        state: "finished",
+        elapsedBeforeRunMs: finished.elapsedMs,
+        runningSince: null,
+        actions: [{ id: completed.lastActionId, teamId: atlas.id }]
+      });
+      expect(persisted.teams.map(([id]: [string, unknown]) => id)).toEqual([atlas.id]);
+    } finally {
+      database.close();
+    }
     expect(
       await call<PhysicalOperationResult>(marker, "undo", { teamId: atlas.id, actionId: completed.lastActionId })
     ).toEqual({ ok: false, error: "Competition is not active" });
