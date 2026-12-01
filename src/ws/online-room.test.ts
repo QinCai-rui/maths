@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { createServer, type Server } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +7,14 @@ import { mock } from "node:test";
 import { Database } from "bun:sqlite";
 import { io, type Socket } from "socket.io-client";
 import { createWSServer } from "./index.server";
-import { DEFAULT_ROOM_SETTINGS, type LeaderboardEntry, type RoomSettings } from "../lib/mathex/schemas";
+import {
+  DEFAULT_ROOM_SETTINGS,
+  type ChatMessage,
+  type LeaderboardEntry,
+  type LogEntry,
+  type RoomSettings
+} from "../lib/mathex/schemas";
+import { buildLeaderboard } from "../lib/mathex/room-state";
 import { RoomStore } from "../lib/mathex/rooms.server";
 
 const question = {
@@ -64,10 +71,15 @@ async function connect(namespace: string, query = {}) {
   await connected;
   return socket;
 }
-async function createRoom(settings: Partial<RoomSettings> = {}, questions = [question, question, question]) {
+async function createRoom(
+  settings: Partial<RoomSettings> = {},
+  questions = [question, question, question],
+  runningTimeMs = 1000,
+  visibilityTracking = false
+) {
   const creator = await connect("/rooms");
   const destination = event<string>(creator, "goto");
-  creator.emit("newRoom", "Test room", questions, 1000, false, {
+  creator.emit("newRoom", "Test room", questions, runningTimeMs, visibilityTracking, {
     ...DEFAULT_ROOM_SETTINGS,
     ...settings
   });
@@ -146,19 +158,27 @@ function failedMarker(code: string, pin = "0000"): Promise<Error> {
   });
 }
 
-beforeAll(async () => {
-  databasePath = joinPath(mkdtempSync(joinPath(tmpdir(), "maths-room-tests-")), "rooms.sqlite");
-  process.env.MATHEX_DB_PATH = databasePath;
+async function startRealtime() {
   server = createServer();
   realtime = createWSServer(server);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
-});
-afterAll(async () => {
-  for (const socket of sockets) socket.disconnect();
+}
+
+async function stopRealtime() {
+  for (const socket of sockets.splice(0)) socket.disconnect();
   realtime.dispose();
   realtime.flush();
   await new Promise<void>((resolve) => realtime.io.close(() => resolve()));
+}
+
+beforeAll(async () => {
+  databasePath = joinPath(mkdtempSync(joinPath(tmpdir(), "maths-room-tests-")), "rooms.sqlite");
+  process.env.MATHEX_DB_PATH = databasePath;
+  await startRealtime();
+});
+afterAll(async () => {
+  await stopRealtime();
   if (previousDatabase === undefined) delete process.env.MATHEX_DB_PATH;
   else process.env.MATHEX_DB_PATH = previousDatabase;
 });
@@ -217,13 +237,13 @@ describe("online rooms through real sockets", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(privateEvents).toBe(0);
   });
-  test("multiple tabs receive the same question and pending-answer transitions", async () => {
+  test("multiple tabs only skip the confirmed question and stay in sync when answering", async () => {
     const questions = [
       { ...question, contents: "Question one", solutions: [{ type: "number" as const, value: 1, group: 0 }] },
       { ...question, contents: "Question two", solutions: [{ type: "number" as const, value: 2, group: 0 }] },
-      { ...question, contents: "Question three", solutions: [{ type: "number" as const, value: 3, group: 0 }] }
+      { ...question, contents: "Question three", skippable: false }
     ];
-    const { host, id } = await createRoom({}, questions);
+    const { host, id } = await createRoom({ allowChat: true }, questions);
     const firstTab = await join(id);
     const secondTab = await join(id);
     const secondStarted = event(secondTab, "gameStart");
@@ -231,16 +251,53 @@ describe("online rooms through real sockets", () => {
     await start(host, firstTab);
     await secondStarted;
     expect(await secondFirstQuestion).toBe("Question one");
-    const nextQuestion = event<string>(secondTab, "newQuestion");
-    firstTab.emit("skip");
-    expect(await nextQuestion).toBe("Question two");
+
+    const reloadWarning = eventWhere(firstTab, "alert", (type) => type === "warning");
+    firstTab.emit("skip"); // Pages loaded before the update do not send the question number.
+    await reloadWarning;
+
+    const firstNextQuestion = event<string>(firstTab, "newQuestion");
+    const secondNextQuestion = event<string>(secondTab, "newQuestion");
+    firstTab.emit("skip", 1);
+    secondTab.emit("skip", 1);
+    expect(await Promise.all([firstNextQuestion, secondNextQuestion])).toEqual(["Question two", "Question two"]);
+
+    // Chat reaches the host after the server has processed earlier packets from that tab.
+    async function waitForSkip(tab: Socket, text: string) {
+      const received = eventWhere<ChatMessage>(host, "chatMessage", (message) => message.text === text);
+      tab.emit("sendChat", text);
+      await received;
+    }
+    secondTab.emit("skip", 1); // A delayed Q1 confirmation while Q2 is already visible.
+    await Promise.all([waitForSkip(firstTab, "First tab confirmed"), waitForSkip(secondTab, "Second tab confirmed")]);
+
+    const store = new RoomStore(databasePath);
+    const afterSkip = store.loadRooms().get(id)!;
+    expect(afterSkip.players.get("alice")).toMatchObject({
+      currentQuestion: 2,
+      questionsCompleted: 1,
+      skips: 1,
+      correctCount: 0
+    });
+    expect(afterSkip.logs.filter((log) => log.type === "skipped").map((log) => log.questionNumber)).toEqual([1]);
+
     const firstRunning = event(firstTab, "running");
     const secondRunning = event(secondTab, "running");
     const secondSettled = event(secondTab, "stopRunning");
     secondTab.emit("answer", 2);
     await Promise.all([firstRunning, secondRunning, secondSettled]);
-    const stored = new RoomStore(databasePath).loadRooms().get(id)!;
-    expect(stored.players.get("alice")).toMatchObject({ currentQuestion: 3, skips: 1, correctCount: 1 });
+
+    firstTab.emit("skip", 3);
+    await waitForSkip(firstTab, "Unskippable question requested");
+    const stored = store.loadRooms().get(id)!;
+    expect(stored.players.get("alice")).toMatchObject({
+      currentQuestion: 3,
+      questionsCompleted: 2,
+      skips: 1,
+      correctCount: 1,
+      finishingTime: null
+    });
+    expect(stored.logs.filter((log) => log.type === "skipped").map((log) => log.questionNumber)).toEqual([1]);
   }, 10000);
   test("host updates stay inside their room", async () => {
     const first = await createRoom();
@@ -250,6 +307,216 @@ describe("online rooms through real sockets", () => {
     await join(first.id);
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(leaked).toBe(false);
+  });
+  test("a skip is counted once and the next question waits through a server restart and rejoin", async () => {
+    const runningTime = 1500;
+    const { host, id } = await createRoom({}, [question, { ...question, contents: "Question two" }], runningTime);
+    const alice = await join(id);
+    const peer = await join(id);
+    await start(host, alice);
+
+    const events: string[] = [];
+    alice.on("running", (duration, skippedQuestion) => events.push(`running:${duration}:${skippedQuestion}`));
+    alice.on("newQuestion", (contents) => events.push(contents));
+    const running = event(alice, "running");
+    alice.emit("skip", 1);
+    await running;
+    const store = new RoomStore(databasePath);
+    const pending = store.loadRooms().get(id)!.players.get("alice")!;
+    expect(pending).toMatchObject({ currentQuestion: 1, skips: 1, questionsCompleted: 1, correctCount: 0 });
+    expect(pending.skipRunningUntil).toBeGreaterThan(Date.now());
+
+    // Rejoining on this socket is an ordered round trip after both attempts.
+    const peerResumed = event(peer, "gameStart");
+    peer.emit("skip", 1);
+    peer.emit("answer", 4);
+    peer.emit("join", "Alice", "alice");
+    await peerResumed;
+    expect(events).toEqual([`running:${runningTime}:1`]);
+    await stopRealtime();
+    await startRealtime();
+
+    const returning = await connect(`/room-${id}`);
+    const resumedEvents: string[] = [];
+    returning.on("newQuestion", (contents) => resumedEvents.push(contents));
+    returning.on("running", (_, skippedQuestion) => resumedEvents.push(`running:${skippedQuestion}`));
+    const remaining = event<number>(returning, "running");
+    const delivered = event<string>(returning, "newQuestion");
+    returning.emit("join", "Alice", "alice");
+    const remainingMs = await remaining;
+    expect(remainingMs).toBeGreaterThan(0);
+    expect(remainingMs).toBeLessThan(runningTime);
+    expect(resumedEvents).toEqual(["running:1"]);
+    expect(await delivered).toBe("Question two");
+    expect(Date.now()).toBeGreaterThanOrEqual(pending.skipRunningUntil!);
+    expect(resumedEvents).toEqual(["running:1", "Question two"]);
+
+    const stored = store.loadRooms().get(id)!;
+    expect(stored.players.get("alice")).toMatchObject({ currentQuestion: 2, skipRunningUntil: null });
+    expect(stored.logs).toEqual([expect.objectContaining({ type: "skipped", questionNumber: 1 })]);
+    returning.disconnect();
+    const reopened = await connect(`/room-${id}`);
+    const afterTrip = event<string>(reopened, "newQuestion");
+    reopened.emit("join", "Alice", "alice");
+    expect(await afterTrip).toBe("Question two");
+    const finished = event(reopened, "gameFinish");
+    reopened.on("running", () => resumedEvents.push("final running"));
+    reopened.emit("skip", 2);
+    await finished;
+    expect(resumedEvents).toEqual(["running:1", "Question two"]);
+    expect(store.loadRooms().get(id)!.players.get("alice")).toMatchObject({
+      currentQuestion: 2,
+      skipRunningUntil: null,
+      finishingTime: expect.any(Number),
+      skips: 2,
+      questionsCompleted: 2,
+      correctCount: 0
+    });
+  });
+
+  test.each(["finish", "kick"] as const)("host %s cancels a pending skip trip", async (action) => {
+    const { host, id } = await createRoom();
+    const alice = await join(id);
+    await start(host, alice);
+    const questions: string[] = [];
+    alice.on("newQuestion", (contents) => questions.push(contents));
+    const running = event(alice, "running");
+    alice.emit("skip", 1);
+    await running;
+    const done = event(alice, action === "finish" ? "gameFinish" : "kicked");
+    host.emit(action, ...(action === "kick" ? ["alice"] : []));
+    await done;
+    await Bun.sleep(1050);
+    expect(questions).toEqual([]);
+    const stored = new RoomStore(databasePath).loadRooms().get(id)!;
+    expect(stored.logs.filter((entry) => entry.type === "skipped")).toHaveLength(1);
+    if (action === "finish") {
+      expect(stored.players.get("alice")).toMatchObject({
+        currentQuestion: 1,
+        skipRunningUntil: null,
+        skips: 1,
+        questionsCompleted: 1,
+        correctCount: 0
+      });
+    } else {
+      expect(stored.players.has("alice")).toBe(false);
+    }
+  });
+  test.each(["upcoming", "elapsed"] as const)("an %s room deadline cancels a restored skip trip", async (deadline) => {
+    const { host, id } = await createRoom({ gameTimerMs: 30000 });
+    const alice = await join(id);
+    await start(host, alice);
+    const running = event(alice, "running");
+    alice.emit("skip", 1);
+    await running;
+    await stopRealtime();
+
+    const store = new RoomStore(databasePath);
+    const pending = store.loadRooms().get(id)!;
+    pending.endsAt = Date.now() + (deadline === "upcoming" ? 250 : -1);
+    expect(pending.endsAt).toBeLessThan(pending.players.get("alice")!.skipRunningUntil!);
+    store.save(pending);
+    await startRealtime();
+
+    const returning = await connect(`/room-${id}`);
+    const questions: string[] = [];
+    returning.on("newQuestion", (contents) => questions.push(contents));
+    const finished = event(returning, "gameFinish");
+    returning.emit("join", "Alice", "alice");
+    await finished;
+    await Bun.sleep(1050);
+    expect(questions).toEqual([]);
+    const stored = store.loadRooms().get(id)!;
+    expect(stored.state).toBe("finished");
+    expect(stored.players.get("alice")).toMatchObject({
+      currentQuestion: 1,
+      skipRunningUntil: null,
+      skips: 1,
+      questionsCompleted: 1,
+      correctCount: 0
+    });
+  });
+  test.each(["answer", "skip"] as const)("fair play tracking stops after a final %s", async (action) => {
+    const { host, id } = await createRoom({}, [question], 1000, true);
+    const alice = await join(id);
+    const bob = await join(id, "Bob", "bob");
+    const bobStarted = event(bob, "gameStart");
+    await start(host, alice);
+    await bobStarted;
+
+    const aliceLeft = event<LogEntry>(host, "log");
+    alice.emit("visibilityChange", true);
+    const departure = await aliceLeft;
+    expect(departure).toMatchObject({ playerId: "alice", type: "visibility", detail: "left the game tab" });
+
+    const aliceFinished = event(alice, "gameFinish");
+    if (action === "answer") alice.emit("answer", 4);
+    else alice.emit("skip", 1);
+    await aliceFinished;
+
+    // The rejoin response confirms the server has processed Alice's earlier packets on this socket.
+    const aliceRejoined = event(alice, "gameFinish");
+    alice.emit("visibilityChange", false);
+    alice.emit("visibilityChange", true);
+    alice.emit("visibilityChange", false);
+    alice.emit("join", "Alice", "alice");
+    await aliceRejoined;
+
+    const live = new RoomStore(databasePath).loadRooms().get(id)!;
+    const aliceState = live.players.get("alice")!;
+    const aliceVisibility = live.logs.filter((log) => log.playerId === "alice" && log.type === "visibility");
+    const secondsAway = Math.ceil((aliceState.finishingTime! - departure.timestamp) / 1000);
+    expect(live.state).toBe("started");
+    expect(aliceState).toMatchObject({ visibilityFlags: 1, awaySince: null });
+    expect(aliceVisibility).toEqual([
+      departure,
+      expect.objectContaining({ timestamp: aliceState.finishingTime, detail: `finished after ${secondsAway}s away` })
+    ]);
+
+    const bobLeft = event<LogEntry>(host, "log");
+    bob.emit("visibilityChange", true);
+    expect(await bobLeft).toMatchObject({ playerId: "bob", detail: "left the game tab" });
+    const bobReturned = event<LogEntry>(host, "log");
+    bob.emit("visibilityChange", false);
+    expect(await bobReturned).toMatchObject({ playerId: "bob", detail: expect.stringMatching(/^returned after /) });
+
+    const bobLeftAgain = event<LogEntry>(host, "log");
+    bob.emit("visibilityChange", true);
+    const bobDeparture = await bobLeftAgain;
+    const bobAwayClosed = event<LogEntry>(host, "log");
+    const bobFinished = event(bob, "gameFinish");
+    host.emit("finish");
+    await bobFinished;
+    const roomClosure = await bobAwayClosed;
+
+    const bobRejoined = event(bob, "gameFinish");
+    bob.emit("visibilityChange", false);
+    bob.emit("visibilityChange", true);
+    bob.emit("join", "Bob", "bob");
+    await bobRejoined;
+
+    const finished = new RoomStore(databasePath).loadRooms().get(id)!;
+    const bobState = finished.players.get("bob")!;
+    expect(finished.state).toBe("finished");
+    expect(finished.players.get("alice")?.finishingTime).toBe(aliceState.finishingTime);
+    expect(bobState).toMatchObject({ visibilityFlags: 2, awaySince: null });
+    expect(finished.logs.filter((log) => log.type === "visibility")).toHaveLength(6);
+    expect(finished.logs.at(-1)).toEqual(roomClosure);
+    expect(roomClosure).toMatchObject({
+      playerId: "bob",
+      timestamp: bobState.finishingTime,
+      detail: `finished after ${Math.ceil((bobState.finishingTime! - bobDeparture.timestamp) / 1000)}s away`
+    });
+    expect(buildLeaderboard(finished)).toMatchObject([
+      {
+        rank: 1,
+        name: "Alice",
+        correctCount: action === "answer" ? 1 : 0,
+        skips: action === "skip" ? 1 : 0,
+        visibilityFlags: 1
+      },
+      { rank: 2, name: "Bob", correctCount: 0, visibilityFlags: 2 }
+    ]);
   });
   test("stopping a round invalidates pending answers without awarding points", async () => {
     const { host, id } = await createRoom();
@@ -475,7 +742,7 @@ describe("online rooms through real sockets", () => {
     const alice = await join(id);
     await start(host, alice);
     const skipped = event(alice, "newQuestion");
-    alice.emit("skip");
+    alice.emit("skip", 1);
     await skipped;
     for (let i = 0; i < 2; i++) {
       const settled = event(alice, "stopRunning");
@@ -634,24 +901,36 @@ describe("online rooms through real sockets", () => {
     expect(await destination).toContain("/mathex/app/live/host?id=");
   }, 10000);
 
-  test("stored deadlines survive reload and expired games finish on startup", async () => {
-    const { host, id } = await createRoom({ gameTimerMs: 30000 });
+  test("an overdue room closes saved away time at the deadline", async () => {
+    const { host, id } = await createRoom({ gameTimerMs: 30000 }, [question], 1000, true);
     const alice = await join(id);
     await start(host, alice);
+    const aliceLeft = event<LogEntry>(host, "log");
+    alice.emit("visibilityChange", true);
+    const departure = await aliceLeft;
     const deadline = new RoomStore(databasePath).loadRooms().get(id)!.endsAt;
     expect(deadline).toBeGreaterThan(Date.now());
     const db = new Database(databasePath);
     const row = db.query<{ data: string }, [string]>("SELECT data FROM mathex_rooms WHERE id = ?").get(id)!;
     const stored = JSON.parse(row.data);
-    stored.endsAt = Date.now() - 1;
+    const cutoff = departure.timestamp + 1500;
+    stored.endsAt = cutoff;
     db.query("UPDATE mathex_rooms SET data = ? WHERE id = ?").run(JSON.stringify(stored), id);
     db.close();
     const secondServer = createServer();
+    const clock = spyOn(Date, "now").mockReturnValue(cutoff + 30000);
     const restored = createWSServer(secondServer);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(new RoomStore(databasePath).loadRooms().get(id)!.state).toBe("finished");
+    clock.mockRestore();
+    const finished = new RoomStore(databasePath).loadRooms().get(id)!;
     restored.dispose();
     restored.flush();
     restored.io.close();
+    const finishedPlayer = finished.players.get("alice")!;
+    expect(finished.state).toBe("finished");
+    expect(finishedPlayer).toMatchObject({ visibilityFlags: 1, awaySince: null, finishingTime: cutoff });
+    expect(finished.logs.filter((log) => log.type === "visibility")).toEqual([
+      departure,
+      expect.objectContaining({ playerId: "alice", timestamp: cutoff, detail: "finished after 2s away" })
+    ]);
   });
 });

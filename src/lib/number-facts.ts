@@ -58,7 +58,8 @@ export function getNumberFacts(n: number): NumberFacts {
 
   let collatzValue = n;
   let collatzSteps = 0;
-  while (collatzValue !== 1 && collatzSteps < 1500) {
+  // Zero stays at zero under the Collatz rule.
+  while (collatzValue > 1 && collatzSteps < 1500) {
     collatzValue = collatzValue % 2 === 0 ? collatzValue / 2 : 3 * collatzValue + 1;
     collatzSteps++;
   }
@@ -66,7 +67,8 @@ export function getNumberFacts(n: number): NumberFacts {
   return {
     isEven: n % 2 === 0,
     isPrime,
-    primeFactorisation: n === 1 ? "1" : primeFactors.join(" × ") || `${n}`,
+    primeFactorisation:
+      n === 0 ? "No prime factorisation" : n === 1 ? "No prime factors (empty product = 1)" : primeFactors.join(" × "),
     factors,
     isTriangular: Number.isInteger(triangularRoot),
     isSquare: Number.isInteger(squareRoot),

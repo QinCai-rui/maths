@@ -3,8 +3,8 @@
 // whose top margins put every word and formula on one shared baseline.
 
 import type { z } from "zod";
-import type { Question, QuestionSet } from "../schemas";
-import { expressionToLatex } from "../expression";
+import type { QuestionSet } from "../schemas";
+import { answerKeySolutions, markerNotes, partName, type AnswerKeySolution } from "./answer-key";
 import { ANSWER_KEY_NOTES_WIDTH_PERCENT, SLIP_GEOMETRY as G } from "./geometry";
 import { mathAtoms, parseBlocks, type Block } from "./blocks";
 import {
@@ -20,7 +20,6 @@ import {
 } from "./layout";
 
 export type QuestionSetValue = z.infer<typeof QuestionSet>;
-type Item = z.infer<typeof Question>;
 type PdfNode = Record<string, unknown>;
 
 export const PT_PER_MM = 72 / 25.4;
@@ -42,7 +41,7 @@ export const FONT_FILES = [
   { file: "HankenGrotesk-Semibold.ttf", family: SANS_FACE, weight: "600", style: "normal" }
 ] as const;
 
-const PDF_FONTS = {
+export const PDF_FONTS = {
   Serif: {
     normal: "SourceSerif4-Regular.ttf",
     bold: "SourceSerif4-Semibold.ttf",
@@ -274,6 +273,10 @@ function textProps(style: TextStyle): PdfNode {
   if (decoration.length) props.decoration = decoration.length === 1 ? decoration[0] : decoration;
   if (style.link) props.link = style.link;
   if (style.color) props.color = style.color;
+  if (style.preserveSpaces) {
+    props.preserveLeadingSpaces = true;
+    props.preserveTrailingSpaces = true;
+  }
   return props;
 }
 
@@ -569,65 +572,39 @@ export async function downloadQuestionSet(set: QuestionSetValue) {
 // ---------------------------------------------------------------------------------------------
 // Answer key
 
-export function solutionGroups(question: Item) {
-  if (!question.requireAllSolutionGroups) return [question.solutions];
-  const groups = new Map<number, Item["solutions"]>();
-  for (const solution of question.solutions) {
-    const group = solution.group ?? 0;
-    groups.set(group, [...(groups.get(group) || []), solution]);
-  }
-  return [...groups.entries()].sort(([a], [b]) => a - b).map(([, solutions]) => solutions);
-}
-
-export function partName(index: number) {
-  let name = "";
-  let value = index + 1;
-  while (value > 0) {
-    name = String.fromCharCode(65 + ((value - 1) % 26)) + name;
-    value = Math.floor((value - 1) / 26);
-  }
-  return `Part ${name}`;
-}
-
-export function markerNotes(question: Item) {
-  const notes = question.answerComment.trim();
-  // The retired editor generated these notes from the skip setting itself.
-  if ((!question.skippable && notes === "[Not skippable]") || (question.skippable && notes === "[Skippable]"))
-    return "";
-  return notes;
-}
-
 const OR_STYLE: TextStyle = { family: "serif", italics: true, color: "#7a7a7a" };
+const SPELLING_STYLE: TextStyle = { family: "sans", color: "#555555", preserveSpaces: true };
 
-function solutionAtoms(group: Item["solutions"]): Atom[] {
+function solutionAtoms(group: AnswerKeySolution[]): Atom[] {
   if (!group.length) return [{ type: "text", text: "—", style: { family: "serif", color: MUTED } }];
-  return group.flatMap((solution, index): Atom[] => {
-    const value: Atom =
-      solution.type === "expression"
-        ? { type: "math", latex: expressionToLatex(String(solution.value)), scale: 1, style: { family: "serif" } }
-        : { type: "text", text: String(solution.value), style: { family: "serif" } };
-    return index ? [{ type: "text", text: " or ", style: OR_STYLE }, value] : [value];
+  return group.flatMap((solution, index) => {
+    const atoms: Atom[] = [];
+    if (index) atoms.push({ type: "text", text: " or ", style: OR_STYLE });
+    if (solution.type === "text") {
+      atoms.push({ type: "text", text: solution.text, style: { family: "serif" } });
+    } else {
+      atoms.push({ type: "math", latex: solution.latex, scale: 1, style: { family: "serif" } });
+      if (solution.spelling) {
+        atoms.push(
+          { type: "text", text: " ", style: { family: "sans" } },
+          { type: "text", text: solution.spelling, style: SPELLING_STYLE }
+        );
+      }
+    }
+    return atoms;
   });
 }
 
-export async function downloadAnswerSet(set: QuestionSetValue) {
-  const pdfMake = await loadPdfMake();
-  const measure = createMeasure();
-  const size = set.pdfOptions.answerTextSize;
-  const margin = mm(18);
-  const contentWidth = mm(G.pageWidthMm) - 2 * margin;
-  const paddings = { left: [0, 8, 8], right: [6, 10, 0] };
-  const numberWidth = Math.max(20, size * 2.2);
-  const notesWidth = (contentWidth * ANSWER_KEY_NOTES_WIDTH_PERCENT) / 100 - paddings.left[2];
-  const answerWidth = contentWidth - numberWidth - notesWidth - 32;
+export async function answerKeyRows(
+  questions: QuestionSetValue["questions"],
+  answerWidth: number,
+  size: number,
+  measure: Measure
+) {
   const smallSize = Math.max(5.5, size * 0.68);
-  const title = set.name.trim() || "Untitled set";
-
-  const header = ["No.", "Answer", "Marking notes"].map((text) => labelNode(text, 7, "#555555"));
-  const rows: PdfNode[][] = [header];
-  for (let index = 0; index < set.questions.length; index++) {
-    const question = set.questions[index];
-    const groups = solutionGroups(question);
+  const rows: PdfNode[][] = [];
+  for (const [index, question] of questions.entries()) {
+    const { groups, expressionRule } = answerKeySolutions(question);
     const labelled = question.requireAllSolutionGroups && groups.length > 1;
     const answer: PdfNode[] = [];
     let firstAscent = size * TYPE.serifAscent;
@@ -641,12 +618,23 @@ export async function downloadAnswerSet(set: QuestionSetValue) {
       if (groupIndex === 0) firstAscent = lines[0].ascent;
       if (labelled) answer.push(labelNode(partName(groupIndex), smallSize, ACCENT, [0, groupIndex ? 0 : 1, 0, 1]));
       answer.push({
-        stack: lines.map((line) => lineNode(line, size)),
+        // Keep each line's text and maths columns on one page, while letting long answers flow.
+        stack: lines.map((line) => ({ ...lineNode(line, size), unbreakable: true })),
         margin: [0, 0, 0, groupIndex < groups.length - 1 ? size * 0.45 : 0]
       });
     }
     if (labelled && question.solutionOrderMatters)
       answer.push(labelNode("Parts must be in order", smallSize, "#6b5a1f", [0, 4, 0, 0]));
+    if (expressionRule) {
+      answer.push({
+        text: expressionRule,
+        font: "Sans",
+        bold: true,
+        fontSize: smallSize,
+        color: "#555555",
+        margin: [0, 4, 0, 0]
+      });
+    }
 
     const notes: PdfNode[] = [];
     if (!question.skippable) notes.push(labelNode("Not skippable", smallSize, WARN, [0, 1, 0, 2]));
@@ -667,48 +655,67 @@ export async function downloadAnswerSet(set: QuestionSetValue) {
       { stack: notes }
     ]);
   }
+  return rows;
+}
 
-  await pdfMake
-    .createPdf({
-      pageSize: "A4",
-      pageMargins: [margin, margin, margin, margin + 6],
-      info: { title: `${title} — answer key`, creator: "Mathex" },
-      defaultStyle: { font: "Serif", fontSize: size, color: INK },
-      footer: (currentPage: number, pageCount: number) => ({
-        columns: [
-          { text: `${fitText(title, { family: "sans" }, 7.5, contentWidth * 0.7, measure)} · Answer key`, width: "*" },
-          { text: `${currentPage} / ${pageCount}`, width: "auto" }
-        ],
+export async function answerKeyDocument(set: QuestionSetValue, measure: Measure) {
+  const size = set.pdfOptions.answerTextSize;
+  const margin = mm(18);
+  const contentWidth = mm(G.pageWidthMm) - 2 * margin;
+  const paddings = { left: [0, 8, 8], right: [6, 10, 0] };
+  const numberWidth = Math.max(20, size * 2.2);
+  const notesWidth = (contentWidth * ANSWER_KEY_NOTES_WIDTH_PERCENT) / 100 - paddings.left[2];
+  const answerWidth = contentWidth - numberWidth - notesWidth - 32;
+  const title = set.name.trim() || "Untitled set";
+  const header = ["No.", "Answer", "Marking notes"].map((text) => labelNode(text, 7, "#555555"));
+  const rows = [header, ...(await answerKeyRows(set.questions, answerWidth, size, measure))];
+
+  return {
+    pageSize: "A4",
+    pageMargins: [margin, margin, margin, margin + 6],
+    info: { title: `${title} — answer key`, creator: "Mathex" },
+    defaultStyle: { font: "Serif", fontSize: size, color: INK },
+    footer: (currentPage: number, pageCount: number) => ({
+      columns: [
+        { text: `${fitText(title, { family: "sans" }, 7.5, contentWidth * 0.7, measure)} · Answer key`, width: "*" },
+        { text: `${currentPage} / ${pageCount}`, width: "auto" }
+      ],
+      font: "Sans",
+      fontSize: 7.5,
+      color: MUTED,
+      margin: [margin, 20, margin, 0]
+    }),
+    content: [
+      labelNode("Answer key", 8, ACCENT, [0, 0, 0, 4]),
+      { text: title, bold: true, fontSize: 20, lineHeight: 1, margin: [0, 0, 0, 3] },
+      {
+        text: `${set.questions.length} question${set.questions.length === 1 ? "" : "s"}`,
         font: "Sans",
-        fontSize: 7.5,
-        color: MUTED,
-        margin: [margin, 20, margin, 0]
-      }),
-      content: [
-        labelNode("Answer key", 8, ACCENT, [0, 0, 0, 4]),
-        { text: title, bold: true, fontSize: 20, lineHeight: 1, margin: [0, 0, 0, 3] },
-        {
-          text: `${set.questions.length} question${set.questions.length === 1 ? "" : "s"}`,
-          font: "Sans",
-          fontSize: 9,
-          color: "#666666",
-          margin: [0, 0, 0, 16]
-        },
-        {
-          table: { headerRows: 1, dontBreakRows: true, widths: [numberWidth, answerWidth, notesWidth], body: rows },
-          layout: {
-            hLineWidth: (line: number, node: { table: { body: unknown[] } }) =>
-              line === 0 ? 0 : line === 1 || line === node.table.body.length ? 0.8 : 0.4,
-            hLineColor: (line: number, node: { table: { body: unknown[] } }) =>
-              line === 1 || line === node.table.body.length ? "#2a2a2a" : "#d4d4d4",
-            vLineWidth: () => 0,
-            paddingLeft: (column: number) => paddings.left[column],
-            paddingRight: (column: number) => paddings.right[column],
-            paddingTop: (row: number) => (row === 0 ? 0 : 6),
-            paddingBottom: (row: number) => (row === 0 ? 4 : 6)
-          }
+        fontSize: 9,
+        color: "#666666",
+        margin: [0, 0, 0, 16]
+      },
+      {
+        // A question's answers or marking notes can be taller than a page.
+        table: { headerRows: 1, widths: [numberWidth, answerWidth, notesWidth], body: rows },
+        layout: {
+          hLineWidth: (line: number, node: { table: { body: unknown[] } }) =>
+            line === 0 ? 0 : line === 1 || line === node.table.body.length ? 0.8 : 0.4,
+          hLineColor: (line: number, node: { table: { body: unknown[] } }) =>
+            line === 1 || line === node.table.body.length ? "#2a2a2a" : "#d4d4d4",
+          vLineWidth: () => 0,
+          paddingLeft: (column: number) => paddings.left[column],
+          paddingRight: (column: number) => paddings.right[column],
+          paddingTop: (row: number) => (row === 0 ? 0 : 6),
+          paddingBottom: (row: number) => (row === 0 ? 4 : 6)
         }
-      ]
-    })
-    .download(filename(set.name, "answers"));
+      }
+    ]
+  };
+}
+
+export async function downloadAnswerSet(set: QuestionSetValue) {
+  const pdfMake = await loadPdfMake();
+  const document = await answerKeyDocument(set, createMeasure());
+  await pdfMake.createPdf(document).download(filename(set.name, "answers"));
 }
