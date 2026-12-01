@@ -6,7 +6,7 @@
   import { renderToString } from "katex";
   import type { Socket } from "socket.io-client";
   import { io } from "#lib/mathex/connection.js";
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { toast } from "svelte-sonner";
   import { copyText } from "#lib/utils.js";
   import { QuestionSet } from "#lib/mathex/schemas.js";
@@ -31,6 +31,9 @@
   import { flip } from "svelte/animate";
   import { fade, slide } from "svelte/transition";
   import { EASE, ms, pop, sheetIn } from "./motion.js";
+  import { SvelteMap } from "svelte/reactivity";
+  import { CollaborativeSetDraft, DraftPdfOptions, DraftQuestion } from "#lib/mathex/collaborative-set.schemas.js";
+  import { readLiveDrafts, writeLiveDrafts, type CoverDetails, type LiveDraft } from "./live-edit-recovery.js";
   import {
     ArrowDown,
     ArrowUp,
@@ -81,6 +84,7 @@
   const MAX_QUESTIONS = 100;
   const QUESTION_SEND_DELAY_MS = 300;
   const SETTINGS_SEND_DELAY_MS = 600;
+  const CoverDraft = CollaborativeSetDraft.omit({ questions: true });
   const emptyQuestion = (): DraftQuestionValue => ({
     contents: "",
     solutions: [],
@@ -147,16 +151,32 @@
   let localSaved = $state(true);
   let draftLoadFailed = $state(false);
   let lastServerMetadata = "";
-  let lastServerPdf = "";
-  const lastQuestionSent = new Map<string, string>();
-  const questionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const questionLoads = new Map<string, Promise<boolean>>();
   let allQuestionsLoad: Promise<boolean> | null = null;
-  let settingsTimer: ReturnType<typeof setTimeout> | null = null;
   let localTimer: ReturnType<typeof setTimeout> | null = null;
   let lockHeartbeat: ReturnType<typeof setInterval> | null = null;
   let activeQuestionCard = $state.raw<HTMLElement | null>(null);
   let closingSocket = false;
+
+  // ── Live draft recovery ───────────────────────────────────────────────────
+  let liveReady = $state(false);
+  let liveDrafts = $state.raw<LiveDraft[]>([]);
+  let recoveryOpen = $state(false);
+  let restoring = $state(false);
+  let recoveryStorageFailed = $state(false);
+  const serverQuestions = new SvelteMap<string, string>();
+  const sentDrafts = new Map<string, LiveDraft>();
+  const liveEditTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const releasedEdits = new SvelteMap<
+    string,
+    {
+      transaction: NonNullable<typeof liveTransaction>;
+      acceptedQuestion: string | undefined;
+      done: Promise<void>;
+      resolve: () => void;
+    }
+  >();
+  let reviewableDrafts = $derived(liveDrafts.filter((draft) => draft.recoverable || recoveryStorageFailed));
 
   // ── UI state ──────────────────────────────────────────────────────────────
   let root = $state<HTMLElement | null>(null);
@@ -270,6 +290,7 @@
 
   // ── History ───────────────────────────────────────────────────────────────
   let undoHistory = $state<HistoryEntry[]>([]);
+  let historyBusy = $state(false);
   let historyTimer: ReturnType<typeof setTimeout> | null = null;
   let localBaseline: CollaborativeSetSnapshot | null = null;
   let liveTransaction: { before: CollaborativeSetSnapshot; target: ApplyClientHistoryTarget; summary: string } | null =
@@ -277,12 +298,11 @@
   let applyingLocalHistory = false;
 
   let isHost = $derived(hostSession);
-  let canEditSet = $derived(!sessionToken || (isHost && sessionStatus === "active"));
-  let canUndo = $derived(undoHistory.some((entry) => entry.status === "applied"));
-  let canRedo = $derived(undoHistory.some((entry) => entry.status === "undone"));
-  let historyAvailable = $derived(!sessionToken || connected);
+  let canEditSet = $derived(!sessionToken || (liveReady && isHost && sessionStatus === "active"));
   let lastUndo = $derived([...undoHistory].reverse().find((entry) => entry.status === "applied"));
   let nextRedo = $derived(undoHistory.find((entry) => entry.status === "undone"));
+  let canUndo = $derived(!!lastUndo && historyAvailable(lastUndo));
+  let canRedo = $derived(!!nextRedo && historyAvailable(nextRedo));
   let sessionUrl = $derived(
     sessionToken && typeof window !== "undefined"
       ? `${window.location.origin}/mathex/app/create/editor/${sessionToken}`
@@ -326,6 +346,15 @@
 
   function sameValue(left: unknown, right: unknown) {
     return JSON.stringify(left) === JSON.stringify(right);
+  }
+
+  function historyAvailable(entry: HistoryEntry) {
+    if (!sessionToken) return true;
+    if (!liveReady || historyBusy) return false;
+    const cover = pendingDraft("details");
+    if (!cover) return true;
+    // Invalid print settings stay editable without blocking history for another section.
+    return entry.target.type !== "details" && !cover.sent?.length && !DraftPdfOptions.safeParse(pdfOptions).success;
   }
 
   function localChange(before: CollaborativeSetSnapshot, after: CollaborativeSetSnapshot) {
@@ -392,11 +421,24 @@
     liveTransaction = { before: editorSnapshot(), target, summary };
   }
 
-  function commitLiveTransaction() {
+  function commitLiveTransaction(acceptedQuestion?: string) {
     const transaction = liveTransaction;
     if (!transaction) return;
     liveTransaction = null;
+    recordLiveTransaction(transaction, acceptedQuestion);
+  }
+
+  function recordLiveTransaction(transaction: NonNullable<typeof liveTransaction>, acceptedQuestion?: string) {
     const after = editorSnapshot();
+    if (transaction.target.type === "question") {
+      if (acceptedQuestion === undefined) return;
+      const { questionId } = transaction.target;
+      const index = after.questions.findIndex(({ id }) => id === questionId);
+      if (index < 0) return;
+      const before = transaction.before.questions.find(({ id }) => id === questionId);
+      if (!before || JSON.stringify(plainQuestion(before)) === acceptedQuestion) return;
+      after.questions[index] = { id: questionId, ...JSON.parse(acceptedQuestion) };
+    }
     if (!sameValue(transaction.before, after)) {
       undoHistory = [
         ...undoHistory.filter((entry) => entry.status !== "undone"),
@@ -477,26 +519,37 @@
 
   function applyServerState(state: CollaborativeSetSnapshot) {
     const localQuestions = new Map(questions.map((question) => [question.id, question]));
-    const pendingMetadata = joined && isHost && JSON.stringify({ name: setName, instructions }) !== lastServerMetadata;
-    const pendingPdf = joined && isHost && JSON.stringify(pdfOptions) !== lastServerPdf;
-    if (!pendingMetadata) {
-      setName = state.name;
-      instructions = state.instructions;
+    const details = { name: state.name, instructions: state.instructions, pdfOptions: state.pdfOptions };
+    if (state.status === "ended") {
+      captureCoverEdit();
+      parkLiveDrafts("details");
     }
+    receiveLiveValue("details", JSON.stringify(details));
+    if (!pendingDraft("details")) showServerDetails();
     // Removed IDs must stop being "loaded". Undo may restore the same ID later, at which
     // point a peer must fetch its contents rather than trust an empty structure summary.
     const presentIds = new Set(state.questions.map(({ id }) => id));
     loadedQuestionIds = Object.fromEntries(Object.entries(loadedQuestionIds).filter(([id]) => presentIds.has(id)));
+    for (const id of serverQuestions.keys()) {
+      if (!presentIds.has(id)) {
+        parkLiveDrafts(id);
+        serverQuestions.delete(id);
+      }
+    }
     questions = state.questions.map((question) => {
       if (ownedLocks[question.id] || loadedQuestionIds[question.id]) return localQuestions.get(question.id) || question;
       return question;
     });
-    if (!pendingPdf) pdfOptions = state.pdfOptions;
     sessionStatus = state.status;
-    lastServerMetadata = JSON.stringify({ name: state.name, instructions: state.instructions });
-    lastServerPdf = JSON.stringify(state.pdfOptions);
     let selectId: string | null = null;
-    if (liveTransaction?.target.type === "structure") {
+    // Cover writes also send a state event to this editor. Commit only a structure change here.
+    if (
+      liveTransaction?.target.type === "structure" &&
+      !sameValue(
+        liveTransaction.before.questions.map(({ id }) => id),
+        state.questions.map(({ id }) => id)
+      )
+    ) {
       if (liveTransaction.target.action === "add" || liveTransaction.target.action === "duplicate") {
         const before = liveTransaction.before.questions;
         const added = questions.find(({ id }) => !before.some((question) => question.id === id));
@@ -510,29 +563,31 @@
     }
     currentQuestionId = questionIdFromUrl();
     // Join loads the set in one request. Later structure events only need newly added questions.
-    if (joined) {
+    if (liveReady) {
       for (const question of questions) if (!loadedQuestionIds[question.id]) void loadQuestion(question.id);
     }
     if (selectId) selectQuestion(selectId);
   }
 
+  function applyServerQuestion(question: CollaborativeQuestionValue) {
+    const index = questions.findIndex(({ id }) => id === question.id);
+    if (index < 0) return false;
+    questions[index] = question;
+    loadedQuestionIds = { ...loadedQuestionIds, [question.id]: true };
+    receiveLiveValue(question.id, JSON.stringify(plainQuestion(question)));
+    return true;
+  }
+
   function loadQuestion(questionId: string): Promise<boolean> {
-    if (!questionId || !sessionToken || !socket) return Promise.resolve(false);
+    const client = socket;
+    if (!questionId || !client?.connected) return Promise.resolve(false);
     if (loadedQuestionIds[questionId]) return Promise.resolve(true);
     const existing = questionLoads.get(questionId);
     if (existing) return existing;
     const load = new Promise<boolean>((resolve) => {
-      socket?.timeout(8_000).emit("getQuestion", { questionId }, (error, result) => {
+      client.timeout(8_000).emit("getQuestion", { questionId }, (error, result) => {
         questionLoads.delete(questionId);
-        if (error || !result?.ok) {
-          resolve(false);
-          return;
-        }
-        const index = questions.findIndex(({ id }) => id === questionId);
-        if (index >= 0 && !ownedLocks[questionId]) questions[index] = result.question;
-        loadedQuestionIds = { ...loadedQuestionIds, [questionId]: true };
-        lastQuestionSent.set(questionId, JSON.stringify(plainQuestion(result.question)));
-        resolve(true);
+        resolve(!error && !!result?.ok && !ownedLocks[questionId] && applyServerQuestion(result.question));
       });
     });
     questionLoads.set(questionId, load);
@@ -565,7 +620,9 @@
         const loaded = { ...loadedQuestionIds };
         for (const question of result.questions) {
           loaded[question.id] = true;
-          if (!ownedLocks[question.id]) lastQuestionSent.set(question.id, JSON.stringify(plainQuestion(question)));
+          if (!ownedLocks[question.id] && questions.some(({ id }) => id === question.id)) {
+            receiveLiveValue(question.id, JSON.stringify(plainQuestion(question)));
+          }
         }
         loadedQuestionIds = loaded;
         resolve(questions.every(({ id }) => loaded[id]));
@@ -590,22 +647,29 @@
   }
 
   function joinSession(reconnecting = false) {
-    if (!socket?.connected) return;
+    const client = socket;
+    if (!client?.connected || joining) return;
     const name = displayName.trim();
     if (!sessionToken || !socket || name.length < 1 || name.length > 20) {
       toast.error("Enter a name between 1 and 20 characters");
       return;
     }
     joining = true;
-    socket.emit(
+    const connectionId = client.id;
+    client.timeout(8_000).emit(
       "joinSession",
       {
         sessionToken,
         displayName: name,
         hostToken: localStorage.getItem(`mathex-collab-host:${sessionToken}`) || undefined
       },
-      (result) => {
+      (error, result) => {
+        if (client.id !== connectionId || !client.connected) return;
         joining = false;
+        if (error) {
+          toast.error("Could not join the live editor. Try again.");
+          return;
+        }
         if (!result.ok) {
           toast.error(result.error);
           return;
@@ -618,11 +682,15 @@
           (collaborator) => collaborator.connectionId === socket?.id && collaborator.isHost
         );
         hasOwnerPin = result.hasOwnerPin;
-        if (reconnecting) loadedQuestionIds = {};
+        if (reconnecting) {
+          loadedQuestionIds = {};
+          serverQuestions.clear();
+        }
         applyServerState(result.state.set);
-        coverOpen = questions.length === 0;
+        if (!reconnecting || !questions.length) coverOpen = questions.length === 0;
         void loadAllQuestions();
         joined = true;
+        liveReady = true;
         ready = true;
         if (reconnecting) toast.success("Reconnected to the live editor");
       }
@@ -636,6 +704,11 @@
     window.addEventListener("popstate", syncQuestionHash);
 
     if (sessionToken) {
+      try {
+        liveDrafts = readLiveDrafts(sessionStorage, sessionToken);
+      } catch {
+        recoveryStorageFailed = true;
+      }
       const savedName = localStorage.getItem(`mathex-collab-name:${sessionToken}`) || "";
       displayName = savedName;
       socket = io("/set-collaboration", {
@@ -650,6 +723,17 @@
         if ((joined || savedName) && displayName && !deleted) joinSession(joined);
       });
       socket.on("disconnect", () => {
+        captureLiveEdits();
+        parkLiveDrafts();
+        sentDrafts.clear();
+        for (const id of releasedEdits.keys()) finishReleasedEdit(id);
+        if (liveTransaction?.target.type === "question") {
+          commitLiveTransaction(serverQuestions.get(liveTransaction.target.questionId));
+        }
+        liveTransaction = null;
+        liveReady = false;
+        joining = false;
+        historyBusy = false;
         connected = false;
         ownedLocks = {};
         locks = [];
@@ -660,40 +744,45 @@
       socket.on("state", applyServerState);
       socket.on("presence", (next) => (collaborators = next));
       socket.on("lockChanged", (questionId, lock, reason) => {
-        const wasMine = ownedLocks[questionId];
+        const stillMine = !!lock && lock.connectionId === socket?.id;
+        const lostLock = ownedLocks[questionId] && !stillMine;
+        if (lostLock) {
+          captureQuestionEdit(questionId);
+          parkLiveDrafts(questionId);
+          if (liveTransaction?.target.type === "question" && liveTransaction.target.questionId === questionId) {
+            commitLiveTransaction(serverQuestions.get(questionId));
+          }
+        }
         locks = lock
           ? [...locks.filter((item) => item.questionId !== questionId), lock]
           : locks.filter((item) => item.questionId !== questionId);
-        if (!lock || lock.connectionId !== socket?.id) ownedLocks = { ...ownedLocks, [questionId]: false };
-        if (wasMine && !lock && reason) {
-          const timer = questionTimers.get(questionId);
-          if (timer) clearTimeout(timer);
-          questionTimers.delete(questionId);
-          if (liveTransaction?.target.type === "question" && liveTransaction.target.questionId === questionId)
-            commitLiveTransaction();
+        if (!stillMine) ownedLocks = { ...ownedLocks, [questionId]: false };
+        if (lostLock) {
           // Show what the server kept, in case a last edit arrived after the lock ended.
           loadedQuestionIds = { ...loadedQuestionIds, [questionId]: false };
           void loadQuestion(questionId);
-          toast.info(
-            reason === "idle"
-              ? "Stopped editing because nothing changed for a while. Click to edit again."
-              : "Lost the edit lock. Click to edit again."
-          );
+          if (reason) {
+            toast.info(
+              reason === "idle"
+                ? "Stopped editing because nothing changed for a while. Click to edit again."
+                : "Lost the edit lock. Click to edit again."
+            );
+          }
         }
       });
-      socket.on("questionUpdated", (question) => {
-        const index = questions.findIndex(({ id }) => id === question.id);
-        if (index < 0) return;
-        questions[index] = question;
-        loadedQuestionIds = { ...loadedQuestionIds, [question.id]: true };
-        lastQuestionSent.set(question.id, JSON.stringify(plainQuestion(question)));
-      });
+      socket.on("questionUpdated", applyServerQuestion);
       socket.on("hostRevoked", () => {
+        captureCoverEdit();
+        parkLiveDrafts("details");
+        showServerDetails();
         hostSession = false;
         localStorage.removeItem(hostTokenKey());
         toast.warning("Someone used the owner PIN, so this browser is no longer the host");
       });
       socket.on("sessionDeleted", () => {
+        captureLiveEdits();
+        parkLiveDrafts();
+        liveReady = false;
         deleted = true;
         joined = false;
       });
@@ -727,8 +816,7 @@
       closingSocket = true;
       if (lockHeartbeat) clearInterval(lockHeartbeat);
       if (historyTimer) clearTimeout(historyTimer);
-      if (settingsTimer) clearTimeout(settingsTimer);
-      for (const timer of questionTimers.values()) clearTimeout(timer);
+      for (const timer of liveEditTimers.values()) clearTimeout(timer);
       if (localTimer) {
         clearTimeout(localTimer);
         if (!sessionToken && !localSaved) saveLocalDraft();
@@ -736,56 +824,315 @@
       window.removeEventListener("hashchange", syncQuestionHash);
       window.removeEventListener("popstate", syncQuestionHash);
       window.removeEventListener("pointerdown", releaseOnOutsidePointer, true);
-      for (const questionId of Object.keys(ownedLocks)) {
-        if (ownedLocks[questionId]) {
-          sendQuestion(questionId);
-          socket?.emit("releaseLock", { questionId });
-        }
-      }
+      captureLiveEdits();
+      parkLiveDrafts();
       socket?.disconnect();
     };
   });
 
   $effect(() => {
-    const serialized = JSON.stringify({ setName, instructions, questions, pdfOptions });
-    if (!ready || applyingLocalHistory || draftLoadFailed) return;
-    if (!sessionToken) {
-      localSaved = false;
-      if (localTimer) clearTimeout(localTimer);
-      localTimer = setTimeout(saveLocalDraft, 500);
-      scheduleHistory();
-      return;
-    }
-    if (!joined || !isHost) return;
-    const metadata = JSON.stringify({ name: setName, instructions });
-    const pdf = JSON.stringify(pdfOptions);
-    if (metadata === lastServerMetadata && pdf === lastServerPdf) return;
-    beginLiveTransaction({ type: "details" }, "edit cover and settings");
-    if (settingsTimer) clearTimeout(settingsTimer);
-    settingsTimer = setTimeout(flushSettings, SETTINGS_SEND_DELAY_MS);
-    serialized;
+    if (sessionToken || !ready || draftLoadFailed) return;
+    // Track nested edits in the local document without saving on every keystroke.
+    JSON.stringify(plainSet());
+    if (applyingLocalHistory) return;
+    localSaved = false;
+    if (localTimer) clearTimeout(localTimer);
+    localTimer = setTimeout(saveLocalDraft, 500);
+    scheduleHistory();
   });
 
-  function flushSettings() {
-    if (settingsTimer) clearTimeout(settingsTimer);
-    settingsTimer = null;
-    if (!sessionToken || !joined || !isHost || !connected) return;
-    const metadata = JSON.stringify({ name: setName, instructions });
-    const pdf = JSON.stringify(pdfOptions);
-    if (metadata !== lastServerMetadata) {
-      lastServerMetadata = metadata;
-      socket?.emit("updateMetadata", { name: setName, instructions }, handleOperation);
+  function pendingDraft(section: string) {
+    return liveDrafts.find((draft) => draft.section === section && !draft.recoverable);
+  }
+
+  function setLiveDrafts(drafts: LiveDraft[]) {
+    liveDrafts = drafts;
+    if (!sessionToken) return;
+    try {
+      writeLiveDrafts(sessionStorage, sessionToken, drafts);
+      recoveryStorageFailed = false;
+    } catch {
+      recoveryStorageFailed = true;
     }
-    if (pdf !== lastServerPdf) {
-      lastServerPdf = pdf;
-      socket?.emit("updatePdfOptions", { pdfOptions: cloneDocument(pdfOptions) }, handleOperation);
+  }
+
+  function removeLiveDraft(id: string) {
+    setLiveDrafts(liveDrafts.filter((draft) => draft.id !== id));
+  }
+
+  function coverDraftValue() {
+    return JSON.stringify({ name: setName, instructions, pdfOptions });
+  }
+
+  function receiveLiveValue(section: string, value: string) {
+    if (section === "details") lastServerMetadata = value;
+    else serverQuestions.set(section, value);
+    let changed = false;
+    const remaining = liveDrafts.flatMap((draft) => {
+      if (!draft.recoverable || draft.section !== section) return [draft];
+      if (draft.after === value) {
+        changed = true;
+        return [];
+      }
+      // A reported value may be one of our edits whose acknowledgement never arrived.
+      if (!draft.sent?.some((edit) => edit.value === value)) return [draft];
+      changed = true;
+      return [{ ...draft, before: value, sent: undefined }];
+    });
+    if (changed) setLiveDrafts(remaining);
+  }
+
+  function showServerDetails() {
+    if (!lastServerMetadata) return;
+    const details: CoverDetails = JSON.parse(lastServerMetadata);
+    setName = details.name;
+    instructions = details.instructions;
+    pdfOptions = details.pdfOptions;
+  }
+
+  function clearLiveEditTimer(section: string) {
+    clearTimeout(liveEditTimers.get(section));
+    liveEditTimers.delete(section);
+  }
+
+  function parkLiveDrafts(section?: string) {
+    const pending = liveDrafts.filter((draft) => !draft.recoverable && (!section || draft.section === section));
+    for (const draft of pending) clearLiveEditTimer(draft.section);
+    if (pending.length) {
+      setLiveDrafts(
+        liveDrafts.flatMap((draft) => {
+          if (!pending.includes(draft)) return [draft];
+          const serverValue = draft.section === "details" ? lastServerMetadata : serverQuestions.get(draft.section);
+          return !draft.sent?.length && serverValue === draft.after ? [] : [{ ...draft, recoverable: true }];
+        })
+      );
     }
-    if (liveTransaction?.target.type === "details") commitLiveTransaction();
+  }
+
+  function trackLiveEdit(section: string, after: string) {
+    untrack(() => {
+      const serverValue = section === "details" ? lastServerMetadata : serverQuestions.get(section);
+      const draft = pendingDraft(section);
+      if (!serverValue || after === (draft?.after ?? serverValue)) return;
+      clearLiveEditTimer(section);
+      if (after === serverValue && !draft?.sent?.length) {
+        if (draft) removeLiveDraft(draft.id);
+        return;
+      }
+      const next = draft
+        ? { ...draft, after }
+        : { id: crypto.randomUUID(), section, before: serverValue, after, recoverable: false };
+      setLiveDrafts(draft ? liveDrafts.map((item) => (item === draft ? next : item)) : [...liveDrafts, next]);
+      liveEditTimers.set(
+        section,
+        setTimeout(() => sendLiveEdit(section), section === "details" ? SETTINGS_SEND_DELAY_MS : QUESTION_SEND_DELAY_MS)
+      );
+    });
+  }
+
+  function captureCoverEdit() {
+    if (liveReady && isHost && sessionStatus === "active" && !applyingLocalHistory) {
+      trackLiveEdit("details", coverDraftValue());
+    }
+  }
+
+  function captureQuestionEdit(questionId: string) {
+    if (!liveReady || !ownedLocks[questionId] || applyingLocalHistory) return;
+    const question = questions.find(({ id }) => id === questionId);
+    if (question) trackLiveEdit(questionId, JSON.stringify(plainQuestion(question)));
+  }
+
+  function captureLiveEdits() {
+    captureCoverEdit();
+    if (currentQuestionId) captureQuestionEdit(currentQuestionId);
+  }
+
+  function draftHistory(draft: LiveDraft) {
+    const target: ApplyClientHistoryTarget =
+      draft.section === "details" ? { type: "details" } : { type: "question", questionId: draft.section };
+    const snapshot = (value: string): CollaborativeSetSnapshot => {
+      const base: CollaborativeSetSnapshot = {
+        sessionToken: sessionToken!,
+        status: "active",
+        updatedAt: 0,
+        name: "",
+        instructions: "",
+        pdfOptions: defaultPdfOptions(),
+        questions: []
+      };
+      const parsed: unknown = JSON.parse(value);
+      if (target.type === "details") return { ...base, ...CoverDraft.parse(parsed) };
+      return { ...base, questions: [{ id: target.questionId, ...DraftQuestion.parse(parsed) }] };
+    };
+    try {
+      return { target, expected: snapshot(draft.before), desired: snapshot(draft.after) };
+    } catch {
+      return null;
+    }
+  }
+
+  function rememberDraftHistory(
+    { target, expected, desired }: NonNullable<ReturnType<typeof draftHistory>>,
+    summary: string
+  ) {
+    undoHistory = [
+      ...undoHistory.filter(({ status }) => status !== "undone"),
+      { target, before: expected, after: desired, summary, status: "applied" as const }
+    ].slice(-100);
+  }
+
+  function sendLiveEdit(section: string) {
+    clearLiveEditTimer(section);
+    const client = socket;
+    const draft = pendingDraft(section);
+    if (!liveReady || !client?.connected || !draft) return;
+    const sent = sentDrafts.get(section);
+    const details = section === "details";
+    // Cover changes compare against the last accepted version. Wait for that result
+    // before sending more cover edits. Question packets are ordered under the same lock.
+    if (details ? !canEditSet || !!sent : !ownedLocks[section] || sent?.after === draft.after) return;
+    const history = details ? draftHistory(draft) : null;
+    if (details && !history) return;
+    const edit = { id: crypto.randomUUID(), value: draft.after };
+    const dispatched = { ...draft, sent: [...(draft.sent ?? []), edit] };
+    sentDrafts.set(section, dispatched);
+    setLiveDrafts(liveDrafts.map((item) => (item === draft ? dispatched : item)));
+    const connectionId = client.id;
+    const acknowledge = (error: Error | null, result?: { ok: true } | { ok: false; error: string }) => {
+      if (client.id !== connectionId || !client.connected || !liveReady) return;
+      const latest = sentDrafts.get(section) === dispatched;
+      if (latest) sentDrafts.delete(section);
+      if (error || !result?.ok) {
+        if (result?.ok === false) {
+          // A rejected send cannot explain the server value, even if a peer saved identical text.
+          setLiveDrafts(
+            liveDrafts.map((item) =>
+              item.id === draft.id ? { ...item, sent: item.sent?.filter(({ id }) => id !== edit.id) } : item
+            )
+          );
+        }
+        if (!latest) return;
+        parkLiveDrafts(section);
+        finishReleasedEdit(section);
+        if (details) {
+          if (!result && lastServerMetadata) receiveLiveValue(section, lastServerMetadata);
+          showServerDetails();
+        } else {
+          if (liveTransaction?.target.type === "question" && liveTransaction.target.questionId === section) {
+            commitLiveTransaction(serverQuestions.get(section));
+          }
+          if (ownedLocks[section]) client.emit("releaseLock", { questionId: section });
+          ownedLocks = { ...ownedLocks, [section]: false };
+          loadedQuestionIds = { ...loadedQuestionIds, [section]: false };
+          void loadQuestion(section);
+        }
+        toast.error(result && !result.ok ? result.error : "The live edit was not confirmed. Review your draft.");
+        return;
+      }
+      if (!details) {
+        serverQuestions.set(section, draft.after);
+        const released = releasedEdits.get(section);
+        if (released) released.acceptedQuestion = draft.after;
+      }
+      const current = liveDrafts.find(({ id }) => id === draft.id);
+      if (current) {
+        if (latest && current.after === draft.after) removeLiveDraft(draft.id);
+        else {
+          const remaining = current.sent?.slice(current.sent.findIndex(({ id }) => id === edit.id) + 1);
+          setLiveDrafts(
+            liveDrafts.map((item) => (item === current ? { ...item, before: draft.after, sent: remaining } : item))
+          );
+        }
+      }
+      if (latest) finishReleasedEdit(section);
+      if (history) {
+        rememberDraftHistory(history, "edit cover and settings");
+        if (!liveEditTimers.has(section)) sendLiveEdit(section);
+      }
+    };
+    // Process acknowledgements in packet order, before a later peer update can change the baseline.
+    if (history) client.timeout(8_000).emit("applyClientHistory", history, acknowledge);
+    else
+      client
+        .timeout(8_000)
+        .emit("updateQuestion", { questionId: section, question: JSON.parse(draft.after) }, acknowledge);
+  }
+
+  function canRestoreDraft(draft: LiveDraft) {
+    if (
+      !draft.recoverable ||
+      !liveReady ||
+      restoring ||
+      acquiringQuestionId ||
+      historyBusy ||
+      sessionStatus !== "active"
+    )
+      return false;
+    if (pendingDraft(draft.section)) return false;
+    if (draft.section === "details") return isHost && coverDraftValue() === draft.before && !!draftHistory(draft);
+    return (
+      serverQuestions.get(draft.section) === draft.before &&
+      !lockedByOther(draft.section) &&
+      !releasedEdits.has(draft.section) &&
+      !!draftHistory(draft)
+    );
+  }
+
+  function draftConflicts(draft: LiveDraft) {
+    if (!liveReady || pendingDraft(draft.section)) return false;
+    const current = draft.section === "details" ? coverDraftValue() : serverQuestions.get(draft.section);
+    return current !== undefined && current !== draft.before;
+  }
+
+  async function restoreDraft(draft: LiveDraft) {
+    const client = socket;
+    if (!client || !canRestoreDraft(draft)) return;
+    const history = draftHistory(draft);
+    if (!history) return;
+    const connectionId = client.id;
+    const questionId = draft.section === "details" ? null : draft.section;
+    let acquired = false;
+    restoring = true;
+    try {
+      finishLiveEdit();
+      if (questionId) {
+        const result = await client.timeout(8_000).emitWithAck("acquireLock", { questionId });
+        if (!result.ok) return toast.error(result.error);
+        acquired = true;
+      }
+      if (client.id !== connectionId || !liveReady) return;
+      // The server checks the original version again, including changes after the dialog opened.
+      const result = await client.timeout(8_000).emitWithAck("applyClientHistory", history);
+      if (!result.ok) return toast.error(result.error);
+      removeLiveDraft(draft.id);
+      rememberDraftHistory(history, `restore ${draftLabel(draft).toLowerCase()} draft`);
+      toast.success("Draft restored to the live set");
+    } catch {
+      toast.error("The restore was not confirmed. Check the live set before trying again.");
+    } finally {
+      if (acquired && client.id === connectionId) client.emit("releaseLock", { questionId });
+      restoring = false;
+    }
+  }
+
+  function draftLabel(draft: LiveDraft) {
+    if (draft.section === "details") return "Cover and print settings";
+    const index = questions.findIndex(({ id }) => draft.section === id);
+    return index < 0 ? "Question draft" : `Question ${index + 1}`;
+  }
+
+  function draftSource(draft: LiveDraft) {
+    try {
+      return JSON.stringify(JSON.parse(draft.after), null, 2);
+    } catch {
+      return draft.after;
+    }
   }
 
   function finishLiveEdit() {
     if (currentQuestionId && ownedLocks[currentQuestionId]) releaseQuestion(currentQuestionId);
-    flushSettings();
+    captureCoverEdit();
+    sendLiveEdit("details");
   }
 
   $effect(() => {
@@ -794,44 +1141,37 @@
     if (questionId && questionId !== currentQuestionId) selectQuestion(questionId, false);
   });
 
-  $effect(() => {
-    if (!sessionToken || !joined || !currentQuestion || !ownedLocks[currentQuestion.id]) return;
-    const questionId = currentQuestion.id;
-    const serialized = JSON.stringify(plainQuestion(currentQuestion));
-    if (serialized === lastQuestionSent.get(questionId)) return;
-    const timer = questionTimers.get(questionId);
-    if (timer) clearTimeout(timer);
-    questionTimers.set(
-      questionId,
-      setTimeout(() => sendQuestion(questionId), QUESTION_SEND_DELAY_MS)
-    );
+  $effect.pre(() => {
+    if (!sessionToken) return;
+    captureLiveEdits();
   });
-
-  function sendQuestion(questionId: string) {
-    const question = questions.find(({ id }) => id === questionId);
-    if (!question || !ownedLocks[questionId]) return;
-    const serialized = JSON.stringify(plainQuestion(question));
-    if (serialized === lastQuestionSent.get(questionId)) return;
-    const timer = questionTimers.get(questionId);
-    if (timer) clearTimeout(timer);
-    questionTimers.delete(questionId);
-    lastQuestionSent.set(questionId, serialized);
-    socket?.emit("updateQuestion", { questionId, question: plainQuestion(question) }, (result) => {
-      if (!result.ok) {
-        lastQuestionSent.delete(questionId);
-        toast.error(result.error);
-      }
-    });
-  }
 
   function releaseQuestion(questionId: string) {
     if (!ownedLocks[questionId]) return;
-    sendQuestion(questionId);
+    captureQuestionEdit(questionId);
+    sendLiveEdit(questionId);
     if (liveTransaction?.target.type === "question" && liveTransaction.target.questionId === questionId) {
-      commitLiveTransaction();
+      if (sentDrafts.has(questionId)) {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        releasedEdits.set(questionId, {
+          transaction: liveTransaction,
+          acceptedQuestion: serverQuestions.get(questionId),
+          done: promise,
+          resolve
+        });
+        liveTransaction = null;
+      } else commitLiveTransaction(serverQuestions.get(questionId));
     }
     socket?.emit("releaseLock", { questionId });
     ownedLocks = { ...ownedLocks, [questionId]: false };
+  }
+
+  function finishReleasedEdit(questionId: string) {
+    const released = releasedEdits.get(questionId);
+    if (!released) return;
+    releasedEdits.delete(questionId);
+    recordLiveTransaction(released.transaction, released.acceptedQuestion);
+    released.resolve();
   }
 
   function handleOperation(result: { ok: true } | { ok: false; error: string }) {
@@ -852,31 +1192,54 @@
     return !!lock && lock.connectionId !== socket?.id;
   }
 
-  function focusQuestion(questionId: string) {
+  async function focusQuestion(questionId: string) {
+    const client = socket;
     if (
-      !sessionToken ||
-      !joined ||
-      !connected ||
+      !client?.connected ||
+      !liveReady ||
       sessionStatus !== "active" ||
       lockedByOther(questionId) ||
       ownedLocks[questionId] ||
-      acquiringQuestionId === questionId
+      !loadedQuestionIds[questionId] ||
+      acquiringQuestionId ||
+      releasedEdits.has(questionId) ||
+      restoring
     )
       return;
-    const question = questions.find(({ id }) => id === questionId);
-    if (question) lastQuestionSent.set(questionId, JSON.stringify(plainQuestion(question)));
+    const connectionId = client.id;
     acquiringQuestionId = questionId;
-    socket?.emit("acquireLock", { questionId }, (result) => {
-      acquiringQuestionId = null;
+    let keepLock = false;
+    try {
+      const result = await client.timeout(8_000).emitWithAck("acquireLock", { questionId });
+      if (client.id !== connectionId || !liveReady) return;
       if (!result.ok) {
         toast.error(result.error);
         return;
       }
+      // Read after the lock is granted so an old local value cannot seed a new edit.
+      const current = await client.timeout(8_000).emitWithAck("getQuestion", { questionId });
+      if (
+        client.id !== connectionId ||
+        !liveReady ||
+        coverOpen ||
+        questionId !== currentQuestionId ||
+        lockFor(questionId)?.connectionId !== connectionId
+      )
+        return;
+      if (!current.ok) return toast.error(current.error);
+      if (!applyServerQuestion(current.question)) return;
       ownedLocks = { ...ownedLocks, [questionId]: true };
-      void loadQuestion(questionId);
+      keepLock = true;
       const index = questions.findIndex(({ id }) => id === questionId);
       beginLiveTransaction({ type: "question", questionId }, `edit question ${index + 1}`);
-    });
+    } catch {
+      if (liveReady) toast.error("Could not reserve the question. Try again.");
+    } finally {
+      if (client.id === connectionId) {
+        if (!keepLock && lockFor(questionId)?.connectionId === connectionId) client.emit("releaseLock", { questionId });
+        if (acquiringQuestionId === questionId) acquiringQuestionId = null;
+      }
+    }
   }
 
   function selectQuestion(questionId: string, updateUrl = true) {
@@ -969,52 +1332,34 @@
     const from = direction === "undo" ? entry.after : entry.before;
     const to = direction === "undo" ? entry.before : entry.after;
     const done = direction === "undo" ? ("undone" as const) : ("applied" as const);
-    const revert = direction === "undo" ? ("applied" as const) : ("undone" as const);
-    const entryIndex = undoHistory.indexOf(entry);
-    const mark = (status: HistoryEntry["status"]) =>
-      (undoHistory = undoHistory.map((candidate, index) =>
-        index === entryIndex ? { ...candidate, status } : candidate
-      ));
+    const mark = () => {
+      undoHistory = undoHistory.map((candidate) => (candidate === entry ? { ...candidate, status: done } : candidate));
+    };
     if (!sessionToken) {
       applySnapshot(to);
-      mark(done);
+      mark();
       return;
     }
-    const rollback = editorSnapshot();
-    // Apply only the history target. Other co-authors may have edited unrelated sections.
-    const next = editorSnapshot();
-    if (entry.target.type === "details") {
-      next.name = to.name;
-      next.instructions = to.instructions;
-      next.pdfOptions = cloneDocument(to.pdfOptions);
-    } else if (entry.target.type === "question") {
-      const questionId = entry.target.questionId;
-      const restored = to.questions.find(({ id }) => id === questionId);
-      if (restored)
-        next.questions = next.questions.map((question) =>
-          question.id === restored.id ? cloneDocument(restored) : question
-        );
-    } else {
-      const current = new Map(next.questions.map((question) => [question.id, question]));
-      next.questions = to.questions.map((question) => current.get(question.id) || cloneDocument(question));
-    }
-    questions = cloneDocument(next.questions);
-    applySnapshot(next);
-    mark(done);
-    socket?.emit(
+    const client = socket;
+    if (!liveReady || !client?.connected || historyBusy) return;
+    historyBusy = true;
+    const connectionId = client.id;
+    // Use the server broadcasts to update the editor. A rejected undo must leave peer edits intact.
+    client.timeout(8_000).emit(
       "applyClientHistory",
       {
         target: entry.target,
         expected: historyTargetSnapshot(from, entry.target),
         desired: historyTargetSnapshot(to, entry.target)
       },
-      (result) => {
-        if (!result.ok) {
-          applySnapshot(rollback);
-          mark(revert);
-          return toast.error(result.error);
+      (error, result) => {
+        if (client.id !== connectionId) return;
+        historyBusy = false;
+        if (error || !result?.ok) {
+          toast.error(result && !result.ok ? result.error : "The history change was not confirmed.");
+          return;
         }
-        liveTransaction = null;
+        mark();
       }
     );
   }
@@ -1024,7 +1369,9 @@
     // so undo never uploads every image in the set twice to a small-board server.
     return {
       ...snapshot,
+      name: target.type === "details" ? snapshot.name : "",
       instructions: target.type === "details" ? snapshot.instructions : "",
+      pdfOptions: target.type === "details" ? snapshot.pdfOptions : defaultPdfOptions(),
       questions:
         target.type === "details"
           ? []
@@ -1037,17 +1384,24 @@
   }
 
   function undo() {
-    flushHistory();
-    if (sessionToken) finishLiveEdit();
-    const entry = [...undoHistory].reverse().find((candidate) => candidate.status === "applied");
-    if (entry) step(entry, "undo");
+    void stepLatest("undo");
   }
 
   function redo() {
+    void stepLatest("redo");
+  }
+
+  async function stepLatest(direction: "undo" | "redo") {
     flushHistory();
-    if (sessionToken) finishLiveEdit();
-    const entry = undoHistory.find((candidate) => candidate.status === "undone");
-    if (entry) step(entry, "redo");
+    if (sessionToken) {
+      finishLiveEdit();
+      if (releasedEdits.size) await Promise.all([...releasedEdits.values()].map(({ done }) => done));
+    }
+    const entry =
+      direction === "undo"
+        ? [...undoHistory].reverse().find((candidate) => candidate.status === "applied")
+        : undoHistory.find((candidate) => candidate.status === "undone");
+    if (entry && historyAvailable(entry)) step(entry, direction);
   }
 
   // ── Sharing ───────────────────────────────────────────────────────────────
@@ -1314,7 +1668,15 @@
 
   // ── Keyboard ──────────────────────────────────────────────────────────────
   function anyModalOpen() {
-    return checksOpen || shareOpen || !!pendingDeleteQuestion || !!pendingImport || confirmNewSet || confirmEndSession;
+    return (
+      recoveryOpen ||
+      checksOpen ||
+      shareOpen ||
+      !!pendingDeleteQuestion ||
+      !!pendingImport ||
+      confirmNewSet ||
+      confirmEndSession
+    );
   }
 
   function onShortcut(event: KeyboardEvent) {
@@ -1348,7 +1710,6 @@
     if (inControl) return;
     if (mod && !event.altKey && (key === "z" || key === "y")) {
       event.preventDefault();
-      if (!historyAvailable) return;
       if (key === "y" || event.shiftKey) {
         if (canRedo) redo();
       } else if (canUndo) undo();
@@ -1401,6 +1762,10 @@
 
 <svelte:window
   onbeforeunload={(event) => {
+    if (sessionToken) {
+      captureLiveEdits();
+      if (recoveryStorageFailed && liveDrafts.length) event.preventDefault();
+    }
     if (!sessionToken && !localSaved) event.preventDefault();
   }}
   onkeydown={onShortcut}
@@ -1446,6 +1811,9 @@
           </button>
         </form>
       {/if}
+      {#if liveDrafts.length}
+        <button type="button" class="mx-btn" onclick={() => (recoveryOpen = true)}>Review unsynced drafts</button>
+      {/if}
     </div>
     <div class="mx-gate-theme">{@render themeButton()}</div>
   </div>
@@ -1476,13 +1844,17 @@
         {/if}
         <div class="mx-status">
           {#if sessionToken}
-            {#if connected}
+            {#if liveReady}
               <span class="live"><i></i>Live</span>
               <span>{isHost ? "Host" : "Co-author"}</span>
               {#if sessionStatus === "ended"}<span class="warn">Read only</span>{/if}
             {:else}
               <span class="warn"><WifiOff class="size-3" /> Reconnecting…</span>
+              {#if connected && !joining}
+                <button type="button" class="mx-btn" onclick={() => joinSession(true)}>Retry connection</button>
+              {/if}
             {/if}
+            {#if liveDrafts.length}<span class="warn" role="status">Unsynced changes</span>{/if}
           {:else}
             <span title="Saved in this browser">{localSaved ? "Saved" : "Saving…"}</span>
           {/if}
@@ -1495,7 +1867,7 @@
             type="button"
             class="mx-icon"
             onclick={undo}
-            disabled={!canUndo || !historyAvailable}
+            disabled={!canUndo}
             title={lastUndo ? `Undo ${lastUndo.summary} (Ctrl+Z)` : "Nothing to undo"}
             aria-label="Undo"><Undo2 /></button
           >
@@ -1503,7 +1875,7 @@
             type="button"
             class="mx-icon"
             onclick={redo}
-            disabled={!canRedo || !historyAvailable}
+            disabled={!canRedo}
             title={nextRedo ? `Redo ${nextRedo.summary} (Ctrl+Shift+Z)` : "Nothing to redo"}
             aria-label="Redo"><Redo2 /></button
           >
@@ -1708,21 +2080,11 @@
           <div class="mx-mobile-tools">
             {@render themeButton()}
             <span>Theme</span>
-            <button
-              type="button"
-              class="mx-icon"
-              onclick={undo}
-              disabled={!canUndo || !historyAvailable}
-              title="Undo"
-              aria-label="Undo"><Undo2 /></button
+            <button type="button" class="mx-icon" onclick={undo} disabled={!canUndo} title="Undo" aria-label="Undo"
+              ><Undo2 /></button
             >
-            <button
-              type="button"
-              class="mx-icon"
-              onclick={redo}
-              disabled={!canRedo || !historyAvailable}
-              title="Redo"
-              aria-label="Redo"><Redo2 /></button
+            <button type="button" class="mx-icon" onclick={redo} disabled={!canRedo} title="Redo" aria-label="Redo"
+              ><Redo2 /></button
             >
           </div>
         </nav>
@@ -1737,6 +2099,16 @@
 
       <!-- Manuscript -->
       <main class="mx-desk" bind:this={mainScroller}>
+        {#if reviewableDrafts.length || recoveryStorageFailed}
+          <div class="mx-banner warn">
+            {#if recoveryStorageFailed}<p>This browser could not save or read the recovery drafts.</p>{/if}
+            {#if reviewableDrafts.length}
+              <button type="button" class="underline" onclick={() => (recoveryOpen = true)}
+                >Review unsynced drafts</button
+              >
+            {/if}
+          </div>
+        {/if}
         {#if draftLoadFailed}
           <div class="mx-banner warn" transition:slide={{ duration: ms(200), easing: EASE }}>
             Your saved draft could not be read. It has not been overwritten. Choose Files → Import set to open a backup,
@@ -1893,16 +2265,20 @@
                   <div class="mx-loading">Loading question…</div>
                 {/if}
               </div>
-              {#if sessionToken && connected && sessionStatus === "active" && !currentLock && !hasOwnLock && currentQuestionLoaded}
+              {#if sessionToken && liveReady && sessionStatus === "active" && (!currentLock || acquiringQuestionId === currentQuestion.id) && !hasOwnLock && currentQuestionLoaded}
                 <button
                   type="button"
                   class="mx-claim"
                   onclick={() => focusQuestion(currentQuestion!.id)}
-                  disabled={acquiringQuestionId === currentQuestion.id}
+                  disabled={acquiringQuestionId === currentQuestion.id || releasedEdits.has(currentQuestion.id)}
                   transition:fade={{ duration: ms(150) }}
                 >
                   <span in:pop={{ y: -6 }}
-                    >{acquiringQuestionId === currentQuestion.id ? "Reserving…" : "Click to edit"}</span
+                    >{releasedEdits.has(currentQuestion.id)
+                      ? "Saving…"
+                      : acquiringQuestionId === currentQuestion.id
+                        ? "Reserving…"
+                        : "Click to edit"}</span
                   >
                 </button>
               {/if}
@@ -2011,6 +2387,54 @@
       {/if}
     </div>
   </div>
+{/if}
+
+{#if sessionToken}
+  <Modal
+    bind:open={recoveryOpen}
+    portal={root}
+    title="Unsynced live drafts"
+    description="When browser storage is available, drafts stay in this tab across reloads. Restore a draft if its section is unchanged, or copy the draft JSON to keep your edits."
+  >
+    {#each reviewableDrafts as draft (draft.id)}
+      <section class="grid gap-2 border-b py-3 last:border-b-0">
+        <h3 class="font-semibold">{draftLabel(draft)}</h3>
+        {#if draftConflicts(draft)}
+          <p>The live version has changed. Copy this draft to keep your edits.</p>
+        {/if}
+        <details>
+          <summary>Show draft</summary>
+          <textarea
+            class="mt-2 w-full rounded border p-2"
+            rows="4"
+            aria-label="Draft source"
+            readonly
+            value={draftSource(draft)}></textarea>
+        </details>
+        <div class="flex flex-wrap gap-2">
+          <button
+            type="button"
+            class="mx-btn primary"
+            disabled={!canRestoreDraft(draft)}
+            onclick={() => restoreDraft(draft)}
+          >
+            Restore draft
+          </button>
+          <button type="button" class="mx-btn" onclick={() => copy(draftSource(draft), "Draft")}> Copy draft </button>
+          <button
+            type="button"
+            class="mx-btn"
+            disabled={restoring || !draft.recoverable}
+            onclick={() => removeLiveDraft(draft.id)}
+          >
+            Discard draft
+          </button>
+        </div>
+      </section>
+    {:else}
+      <p class="py-3">No drafts to recover.</p>
+    {/each}
+  </Modal>
 {/if}
 
 <!-- Share -->
@@ -2411,9 +2835,10 @@
   }
   .mx-status {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 0.5rem;
-    flex: none;
+    gap: 0 0.5rem;
+    min-width: min-content;
     color: var(--mx-muted);
     font-size: 0.75rem;
     white-space: nowrap;
