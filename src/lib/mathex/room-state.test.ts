@@ -12,6 +12,7 @@ function player(change: Partial<RoomSocketData> = {}): RoomSocketData {
     finishingTime: null,
     isRunning: false,
     runningUntil: null,
+    skipRunningUntil: null,
     awaySince: null,
     visibilityFlags: 0,
     skips: 0,

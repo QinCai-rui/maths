@@ -293,7 +293,7 @@
                   <span class="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">sec</span>
                 </div>
                 <p class="text-xs leading-5 text-muted-foreground">
-                  A short pause after every answer. 1 to 60 seconds.
+                  A short pause after each answer or a skip with another question to fetch. 1 to 60 seconds.
                 </p>
               </div>
 

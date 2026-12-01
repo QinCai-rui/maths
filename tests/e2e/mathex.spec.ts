@@ -103,6 +103,54 @@ test("set editor renders math and exports both print PDFs", async ({ page }) => 
   }
 });
 
+test("a skipped question waits for the runner across a browser reload", async ({ page: host }) => {
+  await visit(host, "/mathex/app/create");
+  const chooser = host.waitForEvent("filechooser");
+  await host.getByRole("button", { name: "Click or drag a JSON file" }).click();
+  await (
+    await chooser
+  ).setFiles({
+    name: "skip-runner.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(questions))
+  });
+  await host.getByRole("textbox", { name: "Room name" }).fill("Skip runner regression");
+  await host.getByRole("spinbutton", { name: "Thinking time" }).fill("8");
+  await host.getByRole("button", { name: "Create room", exact: true }).click();
+  await expect(host).toHaveURL(/\/mathex\/app\/manage\?[^#]*id=/);
+  const id = new URL(host.url()).searchParams.get("id")!;
+
+  const player = await host.context().newPage();
+  await visit(player, `/mathex/app/play/${id}`);
+  await player.getByRole("textbox", { name: "Your name" }).fill("Runner");
+  await player.getByRole("button", { name: "Join competition" }).click();
+  await expect(player.getByText("Waiting for the host to start the competition", { exact: true })).toBeVisible();
+  await host.getByRole("button", { name: "Start round", exact: true }).click();
+  await expect(player.getByText("What is 2 + 2?", { exact: true })).toBeVisible();
+  const otherTab = await player.context().newPage();
+  await otherTab.goto(player.url());
+  await otherTab.getByRole("button", { name: "Skip question", exact: true }).click();
+  const otherConfirmation = otherTab.getByRole("alertdialog", { name: "Skip this question?" });
+  await expect(otherConfirmation).toBeVisible();
+  await player.getByRole("button", { name: "Skip question", exact: true }).click();
+  await player
+    .getByRole("alertdialog", { name: "Skip this question?" })
+    .getByRole("button", { name: "Skip question", exact: true })
+    .click();
+
+  const status = player.getByRole("status").filter({ hasText: "Question skipped" });
+  const next = player.getByText("What is 3 + 3?", { exact: true });
+  await expect(status.getByRole("heading", { name: "Runner is fetching your next question..." })).toBeVisible();
+  await expect(otherConfirmation).toBeHidden();
+  await expect(otherTab.getByRole("status").filter({ hasText: "Question skipped" })).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await player.reload({ waitUntil: "domcontentloaded" });
+  await expect(status).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await expect(next).toBeVisible();
+  await expect(status).toHaveCount(0);
+});
+
 for (const theme of ["light", "dark"] as const) {
   test(`host and player complete a real Mathex round in ${theme}`, async ({
     page: host,
