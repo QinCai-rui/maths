@@ -1,3 +1,4 @@
+import { msToMinutesAndSeconds } from "../utils";
 import {
   DEFAULT_ROOM_SETTINGS,
   type Room,
@@ -73,21 +74,57 @@ export function buildLeaderboard(room: Room): LeaderboardEntry[] {
     correctCount: player.correctCount,
     totalQuestions: room.questions.length,
     visibilityFlags: player.visibilityFlags,
-    skips: player.skips
+    skips: player.skips,
+    scoreReachedMs:
+      player.correctCount > 0 && player.correctReachedAtMs !== null && room.startedAt !== null
+        ? player.correctReachedAtMs - room.startedAt
+        : null
   }));
 }
 
 export function exportableResults(entries: LeaderboardEntry[]) {
-  return entries.map(
-    ({ rank, name, totalMs, questionsCompleted, totalQuestions, visibilityFlags, skips, correctCount }) => ({
-      rank,
-      name,
-      totalMs,
-      questionsCompleted,
-      totalQuestions,
-      visibilityFlags,
-      skips,
-      correctCount
-    })
+  return entries.map((entry) => ({
+    rank: entry.rank,
+    name: entry.name,
+    totalMs: entry.totalMs,
+    questionsCompleted: entry.questionsCompleted,
+    totalQuestions: entry.totalQuestions,
+    visibilityFlags: entry.visibilityFlags,
+    skips: entry.skips,
+    correctCount: entry.correctCount,
+    scoreReachedMs: entry.scoreReachedMs
+  }));
+}
+
+export function exportableResultsCsv(entries: LeaderboardEntry[]) {
+  const header =
+    "Rank,Name,Correct Answers,Time (ms),Time,Questions Completed,Total Questions,Skips,Time Score Reached (ms)";
+  const csvText = (value: string) => `"${value.replace(/^[=+@\-\t\r]/, "'$&").replaceAll('"', '""')}"`;
+  const rows = entries.map((entry) =>
+    [
+      entry.rank,
+      csvText(entry.name),
+      entry.correctCount,
+      entry.totalMs ?? "DNF",
+      entry.totalMs !== null ? msToMinutesAndSeconds(entry.totalMs) : "DNF",
+      entry.questionsCompleted,
+      entry.totalQuestions,
+      entry.skips,
+      entry.scoreReachedMs ?? ""
+    ].join(",")
   );
+  return [header, ...rows].join("\n");
+}
+
+export const ONLINE_STANDINGS_RULE =
+  "The player with the most correct answers wins. If scores tie, whoever reached that score first ranks higher. Score times are measured from the start of the round. Names break ties when the times match or the tied players have no correct answers.";
+
+export function tiedScores(entries: LeaderboardEntry[]) {
+  const seen = new Set<number>();
+  const tied = new Set<number>();
+  for (const { correctCount } of entries) {
+    if (seen.has(correctCount)) tied.add(correctCount);
+    seen.add(correctCount);
+  }
+  return tied;
 }

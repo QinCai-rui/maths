@@ -532,12 +532,16 @@ export const createWSServer = (base: ServerInstance) => {
         }, 900);
       }, room.runningTimeMs);
     });
-    socket.on("skip", () => {
+    socket.on("skip", (expectedQuestion) => {
+      if (!Number.isInteger(expectedQuestion) || expectedQuestion !== socket.data.currentQuestion) {
+        if (expectedQuestion === undefined && canPlay(room, socket.data))
+          socket.emit("alert", "warning", "Reload this page before skipping a question.");
+        return;
+      }
       if (!canPlay(room, socket.data)) return;
-      if (socket.data.currentQuestion > room.questions.length) return;
 
-      const currentQuestion = room.questions[socket.data.currentQuestion - 1];
-      if (!currentQuestion.skippable) return;
+      const currentQuestion = room.questions[expectedQuestion - 1];
+      if (!currentQuestion?.skippable) return;
 
       socket.data.skips++;
       socket.data.questionsCompleted++;
