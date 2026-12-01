@@ -598,13 +598,34 @@
               >
                 <div>
                   {#if currentQuestion.requireAllSolutionGroups}
-                    <div class="grid gap-4">
+                    {@const hasMultipleParts = currentQuestion.answerGroups.length > 1}
+                    {@const sharedAnswerTypes =
+                      hasMultipleParts && !currentQuestion.solutionOrderMatters
+                        ? [...new Set(currentQuestion.answerGroups.flat())]
+                        : null}
+                    <div
+                      class="grid gap-4"
+                      role={hasMultipleParts ? "group" : undefined}
+                      aria-label={hasMultipleParts ? "Answer parts" : undefined}
+                      aria-describedby={hasMultipleParts ? "answer-part-order" : undefined}
+                    >
+                      {#if hasMultipleParts}
+                        <p id="answer-part-order" class="text-sm font-medium">
+                          {currentQuestion.solutionOrderMatters
+                            ? "Answer the parts in the order given"
+                            : "Answer the parts in any order"}
+                        </p>
+                      {/if}
                       {#each currentQuestion.answerGroups as answerGroup, index}
+                        {@const inputTypes = sharedAnswerTypes ?? answerGroup}
+                        {@const useTextInput = sharedAnswerTypes
+                          ? sharedAnswerTypes.includes("text")
+                          : answerGroup.length === 1 && answerGroup[0] === "text"}
                         <div class="grid gap-1.5">
                           <Label for={`answer-${index}`}>Answer {index + 1}</Label>
-                          {#if answerGroup.length === 1 && answerGroup[0] === "number"}
+                          {#if inputTypes.length === 1 && inputTypes[0] === "number"}
                             <NumberAnswer id={`answer-${index}`} bind:answer={answers[index]} />
-                          {:else if answerGroup.length === 1 && answerGroup[0] === "text"}
+                          {:else if useTextInput}
                             <TextAnswer id={`answer-${index}`} bind:answer={answers[index]} />
                           {:else}
                             <ExpressionAnswer id={`answer-${index}`} bind:answer={answers[index]} />
