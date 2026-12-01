@@ -3,13 +3,6 @@ import type { z } from "zod";
 
 export const MATHEX_DRAFT_KEY = "mathex-draft";
 
-export async function withMathexDraftLock<T>(operation: () => T): Promise<T> {
-  if (navigator.locks) return navigator.locks.request(MATHEX_DRAFT_KEY, operation);
-  // On older browsers and insecure origins, check and write without yielding.
-  // This still detects earlier changes, but cannot lock out simultaneous writes from another tab.
-  return operation();
-}
-
 function migrateSolutions(solutions: unknown[]): z.infer<typeof Question>["solutions"] {
   return solutions.map((solution) => {
     if (solution && typeof solution === "object" && "type" in solution && "value" in solution) return solution as any;
@@ -89,8 +82,8 @@ export function questionSetDifferences(
   return differences;
 }
 
-export function downloadSetJson(value: unknown, filename = "mathex-set-backup.json") {
-  const blob = new Blob([JSON.stringify(value, null, 2)], { type: "application/json" });
+export function downloadSetJson(json: string, filename: string) {
+  const blob = new Blob([json], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;

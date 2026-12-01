@@ -1,16 +1,16 @@
 <script lang="ts">
-  import { goto } from "$app/navigation";
+  import { beforeNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
   import { DropdownMenu } from "bits-ui";
   import { toggleMode } from "mode-watcher";
   import { renderToString } from "katex";
   import type { Socket } from "socket.io-client";
   import { io } from "#lib/mathex/connection.js";
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { toast } from "svelte-sonner";
   import { copyText } from "#lib/utils.js";
   import { QuestionSet } from "#lib/mathex/schemas.js";
-  import { MATHEX_DRAFT_KEY, withMathexDraftLock } from "#lib/mathex/set-draft.js";
+  import { downloadSetJson, MATHEX_DRAFT_KEY } from "#lib/mathex/set-draft.js";
   import { pdfOptionIssues, questionIssues } from "#lib/mathex/set-issues.js";
   import type {
     CollaborativeQuestionValue,
@@ -89,13 +89,7 @@
     solutionOrderMatters: false,
     skippable: true
   });
-  const defaultPdfOptions = () => ({
-    questionTextSize: 11,
-    answerTextSize: 11,
-    imageHeight: 30,
-    slipHeight: 49.5,
-    cutMargin: 50
-  });
+  const defaultPdfOptions = () => QuestionSet.shape.pdfOptions.parse(undefined);
   const shareExpiries = [
     { value: 3_600_000, label: "1 hour" },
     { value: 21_600_000, label: "6 hours" },
@@ -143,10 +137,12 @@
   let sessionStatus = $state<"active" | "ended">("active");
   let displayName = $state("");
   let ready = $state(false);
-  let localSaved = $state(true);
-  let localDraftConflict = $state(false);
+  let localDraftProblem = $state<"conflict" | "failed" | null>(null);
   let draftLoadFailed = $state(false);
-  let lastSavedDraft: string | null = null;
+  let lastStoredDraft: string | null = null;
+  let lastSavedContent = $state("");
+  let localDraft = $derived(JSON.stringify(plainSet()));
+  let localSaved = $derived(!ready || draftLoadFailed || localDraft === lastSavedContent);
   let lastServerMetadata = "";
   let lastServerPdf = "";
   const lastQuestionSent = new Map<string, string>();
@@ -417,9 +413,7 @@
     }
     if (!sessionToken) {
       localBaseline = editorSnapshot();
-      localSaved = false;
-      if (localTimer) clearTimeout(localTimer);
-      localTimer = setTimeout(saveLocalDraft, 500);
+      scheduleLocalSave();
     }
     queueMicrotask(() => (applyingLocalHistory = false));
   }
@@ -458,8 +452,8 @@
 
   function loadLocalDraft() {
     try {
-      lastSavedDraft = localStorage.getItem(MATHEX_DRAFT_KEY);
-      const parsed = JSON.parse(lastSavedDraft || "null");
+      lastStoredDraft = localStorage.getItem(MATHEX_DRAFT_KEY);
+      const parsed = JSON.parse(lastStoredDraft || "null");
       if (parsed !== null && typeof parsed !== "object") throw new Error("Invalid draft");
       loadSource(Array.isArray(parsed) ? { questions: parsed } : parsed || {});
     } catch {
@@ -468,26 +462,40 @@
     }
   }
 
+  function scheduleLocalSave() {
+    if (localTimer) clearTimeout(localTimer);
+    localTimer = localSaved ? null : setTimeout(saveLocalDraft, 500);
+  }
+
   async function saveLocalDraft() {
     localTimer = null;
+    const save = () => {
+      if (localSaved) return;
+      const next = localDraft;
+      const current = localStorage.getItem(MATHEX_DRAFT_KEY);
+      // A queued autosave must not overwrite a shared replacement or another tab's save.
+      if (current !== lastStoredDraft && current !== next) {
+        localDraftProblem = "conflict";
+        return;
+      }
+      if (current !== next) localStorage.setItem(MATHEX_DRAFT_KEY, next);
+      lastStoredDraft = next;
+      lastSavedContent = next;
+      localDraftProblem = null;
+    };
     try {
-      await withMathexDraftLock(() => {
-        const current = localStorage.getItem(MATHEX_DRAFT_KEY);
-        const next = JSON.stringify(plainSet());
-        // A queued autosave must not overwrite a shared replacement or another tab's save.
-        if (current !== lastSavedDraft && current !== next) {
-          localDraftConflict = true;
-          return;
-        }
-        if (current !== next) localStorage.setItem(MATHEX_DRAFT_KEY, next);
-        lastSavedDraft = next;
-        localDraftConflict = false;
-        localSaved = true;
-      });
+      const locks = navigator.locks;
+      if (locks) await locks.request(MATHEX_DRAFT_KEY, save);
+      else save();
     } catch {
-      toast.error("The draft could not be saved in this browser. It may be too large.");
+      localDraftProblem = "failed";
     }
   }
+
+  beforeNavigate(({ cancel, shallow, willUnload }) => {
+    if (sessionToken || localSaved || shallow || willUnload) return;
+    if (!window.confirm("This tab has unsaved edits. Leave the editor anyway?")) cancel();
+  });
 
   function applyServerState(state: CollaborativeSetSnapshot) {
     const localQuestions = new Map(questions.map((question) => [question.id, question]));
@@ -713,6 +721,8 @@
       });
     } else {
       loadLocalDraft();
+      // Keep the original storage bytes until the editor content actually changes.
+      lastSavedContent = localDraft;
       localBaseline = editorSnapshot();
       ready = true;
     }
@@ -764,9 +774,7 @@
     const serialized = JSON.stringify({ setName, instructions, questions, pdfOptions });
     if (!ready || applyingLocalHistory || draftLoadFailed) return;
     if (!sessionToken) {
-      localSaved = false;
-      if (localTimer) clearTimeout(localTimer);
-      localTimer = setTimeout(saveLocalDraft, 500);
+      untrack(scheduleLocalSave);
       scheduleHistory();
       return;
     }
@@ -1194,13 +1202,7 @@
     const contents = draftLoadFailed
       ? localStorage.getItem(MATHEX_DRAFT_KEY) || ""
       : JSON.stringify(plainSet(), null, 2);
-    const blob = new Blob([contents], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = draftLoadFailed ? "mathex-draft-recovery.json" : `${fileBase()}.json`;
-    anchor.click();
-    URL.revokeObjectURL(url);
+    downloadSetJson(contents, draftLoadFailed ? "mathex-draft-recovery.json" : `${fileBase()}.json`);
   }
 
   async function validatedSet(action = "export") {
@@ -1503,8 +1505,8 @@
               <span class="warn"><WifiOff class="size-3" /> Reconnecting…</span>
             {/if}
           {:else}
-            <span title={localDraftConflict ? "Draft not saved in this tab" : "Saved in this browser"}
-              >{localSaved ? "Saved" : localDraftConflict ? "Not saved" : "Saving…"}</span
+            <span title={localSaved ? "Saved in this browser" : "Draft not saved in this tab"}
+              >{localSaved ? "Saved" : localDraftProblem ? "Not saved" : "Saving…"}</span
             >
           {/if}
         </div>
@@ -1607,7 +1609,12 @@
           </DropdownMenu.Portal>
         </DropdownMenu.Root>
 
-        <button type="button" class="mx-btn primary" onclick={() => openShare("live")}>
+        <button
+          type="button"
+          class="mx-btn primary"
+          aria-label={sessionToken ? "Invite" : "Share"}
+          onclick={() => openShare("live")}
+        >
           {#if sessionToken}<Link2 class="size-4" /><span class="hidden sm:inline">Invite</span>{:else}<Send
               class="size-4"
             /><span class="hidden sm:inline">Share</span>{/if}
@@ -1765,10 +1772,12 @@
             <button type="button" class="underline" onclick={() => (confirmNewSet = true)}>start a blank set</button>.
           </div>
         {/if}
-        {#if localDraftConflict}
+        {#if !localSaved && localDraftProblem}
           <div class="mx-banner warn" role="status">
-            The saved draft changed in another tab. To keep your edits, choose Files → Download as JSON before
-            reloading.
+            {localDraftProblem === "conflict"
+              ? "The saved draft changed in another tab."
+              : "This browser could not save your draft."}
+            To keep your edits, choose Files → Download as JSON before leaving this editor.
           </div>
         {/if}
         {#if sessionStatus === "ended"}
