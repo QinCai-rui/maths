@@ -7,15 +7,10 @@ import { mock } from "node:test";
 import { Database } from "bun:sqlite";
 import { io, type Socket } from "socket.io-client";
 import { createWSServer } from "./index.server";
-import {
-  DEFAULT_ROOM_SETTINGS,
-  type ChatMessage,
-  type LeaderboardEntry,
-  type LogEntry,
-  type RoomSettings
-} from "../lib/mathex/schemas";
-import { buildLeaderboard } from "../lib/mathex/room-state";
+import { DEFAULT_ROOM_SETTINGS, type ChatMessage, type LogEntry, type RoomSettings } from "../lib/mathex/schemas";
+import { buildLeaderboard, exportableResults } from "../lib/mathex/room-state";
 import { RoomStore } from "../lib/mathex/rooms.server";
+import type { LeaderboardEntry } from "../lib/mathex/schemas";
 
 const question = {
   contents: "2 + 2",
@@ -900,6 +895,63 @@ describe("online rooms through real sockets", () => {
     });
     expect(await destination).toContain("/mathex/app/live/host?id=");
   }, 10000);
+
+  test("expired games finish at their saved deadline on startup", async () => {
+    const { host, id } = await createRoom({ gameTimerMs: 30000 }, [question, question]);
+    const alice = await join(id);
+    await join(id, "Zoe", "zoe");
+    await start(host, alice);
+    const store = new RoomStore(databasePath);
+    const room = store.loadRooms().get(id)!;
+    expect(room.endsAt).toBeGreaterThan(Date.now());
+
+    // Model a 30-second timer that was reset 15 seconds into a past round.
+    const deadline = Date.now() - 10_000;
+    const startedAt = deadline - 45_000;
+    const earlyFinish = startedAt + 4_000;
+    room.startedAt = startedAt;
+    room.endsAt = deadline;
+    Object.assign(room.players.get("alice")!, {
+      startingTime: startedAt,
+      finishingTime: earlyFinish,
+      currentQuestion: 2,
+      correctCount: 1,
+      correctReachedAtMs: startedAt + 2_000,
+      questionsCompleted: 2,
+      skips: 1
+    });
+    Object.assign(room.players.get("zoe")!, {
+      startingTime: startedAt,
+      currentQuestion: 2,
+      correctCount: 1,
+      correctReachedAtMs: startedAt + 1_000,
+      questionsCompleted: 1
+    });
+    store.save(room);
+
+    const restored = createWSServer(createServer());
+    const db = new Database(databasePath, { readonly: true });
+    try {
+      // Read SQLite directly so this assertion cannot trigger recovery itself.
+      const row = db.query<{ data: string }, [string]>("SELECT data FROM mathex_rooms WHERE id = ?").get(id)!;
+      const stored = JSON.parse(row.data);
+      expect(stored).toMatchObject({ state: "finished", endsAt: null });
+      expect(stored.players).toContainEqual(["alice", expect.objectContaining({ finishingTime: earlyFinish })]);
+      expect(stored.players).toContainEqual(["zoe", expect.objectContaining({ finishingTime: deadline })]);
+
+      const leaderboard = buildLeaderboard(store.loadRooms().get(id)!);
+      const json = JSON.stringify(exportableResults(leaderboard));
+      expect(JSON.parse(json)).toEqual([
+        expect.objectContaining({ rank: 1, name: "Zoe", correctCount: 1, totalMs: 45_000 }),
+        expect.objectContaining({ rank: 2, name: "Alice", correctCount: 1, totalMs: 4_000 })
+      ]);
+    } finally {
+      db.close();
+      restored.dispose();
+      restored.flush();
+      await restored.io.close();
+    }
+  });
 
   test("an overdue room closes saved away time at the deadline", async () => {
     const { host, id } = await createRoom({ gameTimerMs: 30000 }, [question], 1000, true);
