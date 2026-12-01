@@ -53,27 +53,17 @@
   }
 
   $effect(() => {
-    if (!file) {
-      fileValid = false;
-      questionCount = 0;
-      return;
-    }
+    const selectedFile = file;
+    fileValid = false;
+    questionCount = 0;
+    if (!selectedFile) return;
     (async () => {
       try {
-        const text = await file!.text();
-        const parsed = JSON.parse(text);
-        const result = parseQuestions(parsed);
-        if (!result.success) {
-          fileValid = false;
-          questionCount = 0;
-          return;
-        }
+        const result = parseQuestions(JSON.parse(await selectedFile.text()));
+        if (file !== selectedFile || !result.success) return;
         fileValid = true;
         questionCount = result.data.length;
-      } catch {
-        fileValid = false;
-        questionCount = 0;
-      }
+      } catch {}
     })();
   });
 
@@ -109,10 +99,6 @@
 
   function selectQuestionFile(selectedFile: File | undefined) {
     if (!selectedFile) return;
-    if (selectedFile.type !== "application/json" && !selectedFile.name.toLowerCase().endsWith(".json")) {
-      toast.error("Please choose a .json file");
-      return;
-    }
     file = selectedFile;
     useEditorSet = false;
   }
@@ -120,7 +106,13 @@
   function handleFileDrop(e: DragEvent) {
     e.preventDefault();
     dragOver = false;
-    selectQuestionFile(e.dataTransfer?.files?.[0]);
+    const selectedFile = e.dataTransfer?.files?.[0];
+    if (!selectedFile) return;
+    if (selectedFile.type !== "application/json" && !selectedFile.name.toLowerCase().endsWith(".json")) {
+      toast.error("Please choose a .json file");
+      return;
+    }
+    selectQuestionFile(selectedFile);
   }
 
   async function createRoom() {

@@ -220,9 +220,7 @@ for (const source of ["drop", "picker", "editor"] as const) {
     if (source === "picker") {
       const chooser = host.waitForEvent("filechooser");
       await upload.click();
-      await (
-        await chooser
-      ).setFiles({ name: "questions.json", mimeType: "application/json", buffer: Buffer.from(contents) });
+      await (await chooser).setFiles({ name: "questions.txt", mimeType: "text/plain", buffer: Buffer.from(contents) });
     } else {
       const dropFile = (name: string, type: string) =>
         upload.evaluate(
@@ -238,7 +236,8 @@ for (const source of ["drop", "picker", "editor"] as const) {
       await expect(createRoom).toBeEnabled();
       await dropFile("questions.json", "application/json");
     }
-    await expect(host.getByRole("button", { name: /questions\.json\s+1 question$/ })).toBeVisible();
+    const selectedFile = source === "picker" ? /questions\.txt\s+1 question$/ : /questions\.json\s+1 question$/;
+    await expect(host.getByRole("button", { name: selectedFile })).toBeVisible();
     if (source === "editor") await editor.click();
 
     await createRoom.click();
