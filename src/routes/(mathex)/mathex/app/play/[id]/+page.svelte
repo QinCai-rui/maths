@@ -46,7 +46,6 @@
   import { Confetti } from "svelte-confetti";
   let confetti = $state(false);
 
-  import DOMPurify from "dompurify";
   import { renderMath } from "#lib/mathex/content.js";
   const reduceMotion = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
@@ -221,7 +220,7 @@
       answerFeedback = null;
       currentQuestion = {
         number: questionNumber,
-        content: DOMPurify.sanitize(content),
+        content,
         answerGroups,
         requireAllSolutionGroups,
         solutionOrderMatters,

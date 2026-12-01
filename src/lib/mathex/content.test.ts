@@ -12,6 +12,7 @@ globals.DOMParser = dom.window.DOMParser;
 globals.NodeList = dom.window.NodeList;
 
 const { renderMath } = await import("./content");
+const { parseBlocks } = await import("./print/blocks");
 
 function parse(html: string) {
   const container = dom.window.document.createElement("div");
@@ -60,5 +61,53 @@ describe("renderMath", () => {
     const container = parse(renderMath("<p>$$a<b$$ and $$c>d$$</p>"));
     const annotations = [...container.querySelectorAll("annotation")].map((node) => node.textContent);
     expect(annotations).toEqual(["a<b", "c>d"]);
+  });
+
+  test("decodes character references in formula text once", () => {
+    const container = parse(renderMath(String.raw`<p>$$\text{\&amp;lt;}$$</p>`));
+    expect(container.querySelector("mtext")?.textContent).toBe("&lt;");
+  });
+
+  test("keeps literal delimiters in other paragraphs and attributes out of the formula", () => {
+    const html = '<p>Type $$ to start an equation.</p><p title="$$ example">If $$x<y>z$$, explain.</p>';
+    const container = parse(renderMath(html));
+    const paragraphs = container.querySelectorAll("p");
+    expect(paragraphs).toHaveLength(2);
+    expect(paragraphs[0].textContent).toBe("Type $$ to start an equation.");
+    expect(paragraphs[1].getAttribute("title")).toBe("$$ example");
+    expect(paragraphs[1].querySelector("annotation")?.textContent).toBe("x<y>z");
+    expect(paragraphs[1].textContent).toEndWith(", explain.");
+  });
+
+  test("preserves raw LaTeX column separators that resemble an HTML entity", () => {
+    const latex = String.raw`\begin{matrix}a&lt\\b&c\end{matrix}`;
+    const container = parse(renderMath(`<p>$$${latex}$$</p>`));
+    expect(container.querySelector("annotation")?.textContent).toBe(latex);
+    expect(container.querySelectorAll("mtr:first-child mtd")).toHaveLength(2);
+  });
+});
+
+test.each([
+  ["x<y", "x<y"],
+  ["x < y", "x < y"],
+  ["x \\lt y", "x \\lt y"],
+  ["x&lt;y", "x<y"],
+  ["x&#60;y", "x<y"]
+])("preserves the comparison and following prose in print: %s", (stored, latex) => {
+  const tail = "and y = 3, find the largest integer x.";
+  const html = `<p>If $$${stored}$$ ${tail}</p>`;
+  const content = parse(renderMath(html));
+  expect(content.querySelector("math mo")?.textContent).toBe("<");
+  expect(content.querySelector("annotation")?.textContent).toBe(latex);
+  expect(content.textContent).toContain(tail);
+
+  const [block] = parseBlocks(html);
+  expect(block).toMatchObject({
+    kind: "text",
+    atoms: [
+      { type: "text", text: "If " },
+      { type: "math", latex, scale: 1 },
+      { type: "text", text: ` ${tail}` }
+    ]
   });
 });
