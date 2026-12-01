@@ -6,10 +6,10 @@ import { join as joinPath } from "node:path";
 import { Database } from "bun:sqlite";
 import { io, type Socket } from "socket.io-client";
 import { createWSServer } from "./index.server";
-import { DEFAULT_ROOM_SETTINGS, type RoomSettings } from "../lib/mathex/schemas";
+import { DEFAULT_ROOM_SETTINGS, type QuestionValue, type RoomSettings } from "../lib/mathex/schemas";
 import { RoomStore } from "../lib/mathex/rooms.server";
 
-const question = {
+const question: QuestionValue = {
   contents: "2 + 2",
   solutions: [{ type: "number", value: 4, group: 0 }],
   allowEquivalent: true,
