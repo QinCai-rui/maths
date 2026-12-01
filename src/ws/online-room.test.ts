@@ -6,7 +6,7 @@ import { join as joinPath } from "node:path";
 import { Database } from "bun:sqlite";
 import { io, type Socket } from "socket.io-client";
 import { createWSServer } from "./index.server";
-import { DEFAULT_ROOM_SETTINGS, type RoomSettings } from "../lib/mathex/schemas";
+import { DEFAULT_ROOM_SETTINGS, type ChatMessage, type RoomSettings } from "../lib/mathex/schemas";
 import { RoomStore } from "../lib/mathex/rooms.server";
 
 const question = {
@@ -198,13 +198,13 @@ describe("online rooms through real sockets", () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(privateEvents).toBe(0);
   });
-  test("multiple tabs receive the same question and pending-answer transitions", async () => {
+  test("multiple tabs only skip the confirmed question and stay in sync when answering", async () => {
     const questions = [
       { ...question, contents: "Question one", solutions: [{ type: "number" as const, value: 1, group: 0 }] },
       { ...question, contents: "Question two", solutions: [{ type: "number" as const, value: 2, group: 0 }] },
-      { ...question, contents: "Question three", solutions: [{ type: "number" as const, value: 3, group: 0 }] }
+      { ...question, contents: "Question three", skippable: false }
     ];
-    const { host, id } = await createRoom({}, questions);
+    const { host, id } = await createRoom({ allowChat: true }, questions);
     const firstTab = await join(id);
     const secondTab = await join(id);
     const secondStarted = event(secondTab, "gameStart");
@@ -212,16 +212,53 @@ describe("online rooms through real sockets", () => {
     await start(host, firstTab);
     await secondStarted;
     expect(await secondFirstQuestion).toBe("Question one");
-    const nextQuestion = event<string>(secondTab, "newQuestion");
-    firstTab.emit("skip");
-    expect(await nextQuestion).toBe("Question two");
+
+    const reloadWarning = eventWhere(firstTab, "alert", (type) => type === "warning");
+    firstTab.emit("skip"); // Pages loaded before the update do not send the question number.
+    await reloadWarning;
+
+    const firstNextQuestion = event<string>(firstTab, "newQuestion");
+    const secondNextQuestion = event<string>(secondTab, "newQuestion");
+    firstTab.emit("skip", 1);
+    secondTab.emit("skip", 1);
+    expect(await Promise.all([firstNextQuestion, secondNextQuestion])).toEqual(["Question two", "Question two"]);
+
+    // Chat reaches the host after the server has processed earlier packets from that tab.
+    async function waitForSkip(tab: Socket, text: string) {
+      const received = eventWhere<ChatMessage>(host, "chatMessage", (message) => message.text === text);
+      tab.emit("sendChat", text);
+      await received;
+    }
+    secondTab.emit("skip", 1); // A delayed Q1 confirmation while Q2 is already visible.
+    await Promise.all([waitForSkip(firstTab, "First tab confirmed"), waitForSkip(secondTab, "Second tab confirmed")]);
+
+    const store = new RoomStore(databasePath);
+    const afterSkip = store.loadRooms().get(id)!;
+    expect(afterSkip.players.get("alice")).toMatchObject({
+      currentQuestion: 2,
+      questionsCompleted: 1,
+      skips: 1,
+      correctCount: 0
+    });
+    expect(afterSkip.logs.filter((log) => log.type === "skipped").map((log) => log.questionNumber)).toEqual([1]);
+
     const firstRunning = event(firstTab, "running");
     const secondRunning = event(secondTab, "running");
     const secondSettled = event(secondTab, "stopRunning");
     secondTab.emit("answer", 2);
     await Promise.all([firstRunning, secondRunning, secondSettled]);
-    const stored = new RoomStore(databasePath).loadRooms().get(id)!;
-    expect(stored.players.get("alice")).toMatchObject({ currentQuestion: 3, skips: 1, correctCount: 1 });
+
+    firstTab.emit("skip", 3);
+    await waitForSkip(firstTab, "Unskippable question requested");
+    const stored = store.loadRooms().get(id)!;
+    expect(stored.players.get("alice")).toMatchObject({
+      currentQuestion: 3,
+      questionsCompleted: 2,
+      skips: 1,
+      correctCount: 1,
+      finishingTime: null
+    });
+    expect(stored.logs.filter((log) => log.type === "skipped").map((log) => log.questionNumber)).toEqual([1]);
   }, 10000);
   test("host updates stay inside their room", async () => {
     const first = await createRoom();
@@ -365,7 +402,7 @@ describe("online rooms through real sockets", () => {
     const alice = await join(id);
     await start(host, alice);
     const skipped = event(alice, "newQuestion");
-    alice.emit("skip");
+    alice.emit("skip", 1);
     await skipped;
     for (let i = 0; i < 2; i++) {
       const settled = event(alice, "stopRunning");
