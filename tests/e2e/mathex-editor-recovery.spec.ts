@@ -26,7 +26,7 @@ async function holdEdits(page: Page) {
 
 async function networkSwitch(page: Page) {
   let offline = false;
-  let dropNextQuestionReply = false;
+  let dropReplyFor: "updateQuestion" | "applyClientHistory" | undefined;
   let closeSocket: (() => Promise<void>) | undefined;
   page.on("request", (request) => {
     if (request.isNavigationRequest() && request.resourceType() === "document") closeSocket = undefined;
@@ -37,11 +37,11 @@ async function networkSwitch(page: Page) {
     const server = client.connectToServer();
     let droppedReply: string | undefined;
     client.onMessage((message) => {
-      if (dropNextQuestionReply && typeof message === "string") {
-        const packet = message.match(/^42\/set-collaboration,(\d+)\["updateQuestion",/);
-        if (packet) {
+      if (dropReplyFor && typeof message === "string") {
+        const packet = message.match(/^42\/set-collaboration,(\d+)\["(updateQuestion|applyClientHistory)",/);
+        if (packet?.[2] === dropReplyFor) {
           droppedReply = `43/set-collaboration,${packet[1]}[`;
-          dropNextQuestionReply = false;
+          dropReplyFor = undefined;
         }
       }
       server.send(message);
@@ -61,9 +61,9 @@ async function networkSwitch(page: Page) {
     });
   });
   return {
-    async loseNextQuestionReply() {
+    async loseNextReply(event: NonNullable<typeof dropReplyFor>) {
       await expect.poll(() => Boolean(closeSocket)).toBe(true);
-      dropNextQuestionReply = true;
+      dropReplyFor = event;
     },
     async cut() {
       await expect.poll(() => Boolean(closeSocket)).toBe(true);
@@ -113,7 +113,7 @@ test("two authors can recover unsent live edits without overwriting newer conten
     );
     const author = await authorContext.newPage();
     author.on("pageerror", (error) => browserErrors.push(`Co-author: ${error.message}`));
-    const network = await networkSwitch(author);
+    const [network, hostNetwork] = await Promise.all([networkSwitch(author), networkSwitch(host)]);
     await Promise.all([visit(host, path), visit(author, path)]);
     await author.getByRole("textbox", { name: "Your name" }).fill("Jae");
     await author.getByRole("button", { name: "Join", exact: true }).click();
@@ -127,7 +127,7 @@ test("two authors can recover unsent live edits without overwriting newer conten
 
     const acceptedWithoutReply = "How many sides does a square have?";
     const authorEditor = await editQuestion(author);
-    await network.loseNextQuestionReply();
+    await network.loseNextReply("updateQuestion");
     await authorEditor.fill(acceptedWithoutReply);
     await expect(question(host)).toHaveText(acceptedWithoutReply);
     await holdEdits(author);
@@ -192,10 +192,18 @@ test("two authors can recover unsent live edits without overwriting newer conten
     const hostTitle = host.getByRole("textbox", { name: "Title", exact: true });
     const authorTitle = author.getByRole("textbox", { name: "Set title", exact: true });
     const slipHeight = host.getByRole("spinbutton", { name: "Slip height" });
+    const acceptedTitleWithoutReply = "Geometry qualifying";
     const acknowledgedTitle = "Geometry championship";
+    await hostNetwork.loseNextReply("applyClientHistory");
+    await hostTitle.fill(acceptedTitleWithoutReply);
+    await expect(authorTitle).toHaveValue(acceptedTitleWithoutReply);
     await hostTitle.fill(acknowledgedTitle);
+    await expect(host.getByRole("button", { name: "Review unsynced drafts" })).toBeVisible({ timeout: 12_000 });
+    const lostCoverReplyDraft = await reviewDrafts(host);
+    await lostCoverReplyDraft.getByRole("button", { name: "Restore draft" }).click();
     await expect(authorTitle).toHaveValue(acknowledgedTitle);
     await expect(unsynced(host)).toBeHidden();
+    await lostCoverReplyDraft.getByRole("button", { name: "Close", exact: true }).click();
 
     const revisedTitle = "Geometry finals";
     await holdEdits(host);

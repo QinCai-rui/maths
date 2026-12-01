@@ -984,8 +984,10 @@
         if (!latest) return;
         parkLiveDrafts(section);
         finishReleasedEdit(section, serverQuestions.get(section));
-        if (details) showServerDetails();
-        else {
+        if (details) {
+          if (lastServerMetadata) receiveLiveValue(section, lastServerMetadata);
+          showServerDetails();
+        } else {
           if (liveTransaction?.target.type === "question" && liveTransaction.target.questionId === section) {
             commitLiveTransaction(serverQuestions.get(section));
           }
