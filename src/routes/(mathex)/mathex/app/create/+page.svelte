@@ -104,15 +104,22 @@
       !creating
   );
 
+  function selectQuestionFile(selectedFile: File | undefined) {
+    if (!selectedFile) return;
+    file = selectedFile;
+    useEditorSet = false;
+  }
+
   function handleFileDrop(e: DragEvent) {
     e.preventDefault();
     dragOver = false;
-    const dropped = e.dataTransfer?.files?.[0];
-    if (dropped && (dropped.type === "application/json" || dropped.name.endsWith(".json"))) {
-      file = dropped;
-    } else {
-      toast.error("Please drop a .json file");
+    const selectedFile = e.dataTransfer?.files?.[0];
+    if (!selectedFile) return;
+    if (selectedFile.type !== "application/json" && !selectedFile.name.toLowerCase().endsWith(".json")) {
+      toast.error("Please choose a .json file");
+      return;
     }
+    selectQuestionFile(selectedFile);
   }
 
   function createRoom() {
@@ -232,10 +239,7 @@
                   const input = document.createElement("input");
                   input.type = "file";
                   input.accept = ".json,application/json";
-                  input.onchange = () => {
-                    file = input.files?.[0];
-                    useEditorSet = false;
-                  };
+                  input.onchange = () => selectQuestionFile(input.files?.[0]);
                   input.click();
                 }}
                 type="button"
@@ -289,7 +293,7 @@
                   <span class="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground">sec</span>
                 </div>
                 <p class="text-xs leading-5 text-muted-foreground">
-                  A short pause after every answer. 1 to 60 seconds.
+                  A short pause after each answer or a skip with another question to fetch. 1 to 60 seconds.
                 </p>
               </div>
 

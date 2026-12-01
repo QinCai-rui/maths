@@ -35,8 +35,36 @@ describe("expression answers", () => {
     expect(checkSolution("x*2", question({ solutions: solution, allowEquivalent: true }))).toBe(true);
   });
 
-  test("requires an exact string when equivalents are disabled", () => {
-    expect(checkSolution("x*2", question({ solutions: solution, allowEquivalent: false }))).toBe(false);
+  test.each([
+    ["(3)/(28)", "3/28"],
+    ["x^(10)", "x^10"],
+    ["((a+b))/(c)", "(a+b)/c"]
+  ])("accepts %s and %s as the same structure in exact mode", (stored, guess) => {
+    const q = question({ solutions: [{ type: "expression", value: stored, group: 0 }], allowEquivalent: false });
+    expect(checkSolution(guess, q)).toBe(true);
+  });
+
+  test.each([
+    ["(3)/(28)", "6/56"],
+    ["(3)/(28)", "3.0/28"],
+    ["x^(10)", "x^1e1"],
+    ["x^10", "x^10 # note"],
+    ["x^2", "x*x"],
+    ["2*x", "x*2"],
+    ["(x+1)*2", "2*x+2"],
+    ["(a+b)/c", "a+b/c"],
+    ["(-x)^2", "-x^2"],
+    ["x^(9007199254740992)", "x^9007199254740993"],
+    ["undefined", " "]
+  ])("distinguishes %s from %s in exact mode", (stored, guess) => {
+    const q = question({ solutions: [{ type: "expression", value: stored, group: 0 }], allowEquivalent: false });
+    expect(checkSolution(guess, q)).toBe(false);
+  });
+
+  test("keeps literal matches when a stored expression cannot be parsed", () => {
+    const q = question({ solutions: [{ type: "expression", value: "x^", group: 0 }], allowEquivalent: false });
+    expect(checkSolution(" x^ ", q)).toBe(true);
+    expect(checkSolution("x+", q)).toBe(false);
   });
 });
 

@@ -138,7 +138,7 @@
   };
 
   const submit = () => {
-    if (!playing || !input) return;
+    if (!playing || input.trim() === "") return;
     const timeTaken = (performance.now() - questionStartedAt) / 1000;
     if (Number(input) === question.answer) {
       streak++;

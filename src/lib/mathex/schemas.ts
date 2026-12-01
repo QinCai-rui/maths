@@ -21,7 +21,7 @@ export interface RoomServerToClientEvents {
   chatMessage: (message: ChatMessage) => void;
   chatDeleted: (id: string) => void;
   chatMuted: (muted: boolean) => void;
-  running: (durationMs: number) => void;
+  running: (durationMs: number, skippedQuestion?: number) => void;
   answerResult: (correct: boolean) => void;
   stopRunning: () => void;
   newQuestion: (
@@ -42,7 +42,7 @@ export interface RoomServerToClientEvents {
 export interface RoomClientToServerEvents {
   join: (name: string, playerId: string) => void;
   answer: (value: string | number | (string | number)[]) => void;
-  skip: () => void;
+  skip: (expectedQuestion: number) => void;
   visibilityChange: (hidden: boolean) => void;
   sendChat: (text: string) => void;
 }
@@ -58,6 +58,8 @@ export interface RoomSocketData {
   finishingTime: number | null;
   isRunning: boolean;
   runningUntil: number | null;
+  /** When the runner can bring the next question after skipping currentQuestion. */
+  skipRunningUntil: number | null;
   awaySince: number | null;
   visibilityFlags: number;
   skips: number;
@@ -90,6 +92,8 @@ export interface LeaderboardEntry {
   visibilityFlags: number;
   skips: number;
   correctCount: number;
+  /** Milliseconds from the round start to the most recent correct answer. */
+  scoreReachedMs: number | null;
 }
 
 export interface RoomCreateClientToServerEvents {

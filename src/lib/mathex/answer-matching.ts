@@ -1,4 +1,4 @@
-import { all, create } from "mathjs";
+import { all, create, type MathNode } from "mathjs";
 import type { z } from "zod";
 import type { Question } from "./schemas";
 
@@ -7,6 +7,12 @@ const math = create(all);
 type QuestionValue = z.infer<typeof Question>;
 type Solution = QuestionValue["solutions"][number];
 
+function withoutParentheses(node: MathNode): MathNode {
+  // The parsed tree already records grouping through the nesting of its operators.
+  if (math.isParenthesisNode(node)) return withoutParentheses(node.content);
+  return node.map(withoutParentheses);
+}
+
 export function matchesSolution(guess: string | number, solution: Solution, question: QuestionValue) {
   if (solution.type === "number") {
     // Number("") and Number("   ") are 0, which would award a blank answer.
@@ -14,9 +20,20 @@ export function matchesSolution(guess: string | number, solution: Solution, ques
     return Number(guess) === solution.value;
   }
   if (solution.type === "text") return String(guess).trim().toLowerCase() === solution.value.trim().toLowerCase();
-  if (!question.allowEquivalent) return String(guess).trim() === solution.value;
+
+  const answer = String(guess);
   try {
-    return math.symbolicEqual(math.parse(solution.value), math.parse(String(guess)));
+    if (question.allowEquivalent) return math.symbolicEqual(math.parse(solution.value), math.parse(answer));
+
+    const trimmed = answer.trim();
+    if (trimmed === solution.value) return true;
+
+    // The parser drops comments and the original spelling of numeric literals.
+    // Require the same source apart from parentheses before comparing grouping.
+    if (trimmed.includes("#") || trimmed.replace(/[()]/g, "") !== solution.value.replace(/[()]/g, "")) return false;
+    const expected = withoutParentheses(math.parse(solution.value));
+    if (math.isConstantNode(expected) && expected.value === undefined) return false;
+    return expected.equals(withoutParentheses(math.parse(trimmed)));
   } catch {
     return false;
   }

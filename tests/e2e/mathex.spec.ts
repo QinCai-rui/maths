@@ -164,6 +164,54 @@ test("a set with no solutions for a question can be exported but cannot create a
   await expect(createRoom).toBeDisabled();
 });
 
+test("a skipped question waits for the runner across a browser reload", async ({ page: host }) => {
+  await visit(host, "/mathex/app/create");
+  const chooser = host.waitForEvent("filechooser");
+  await host.getByRole("button", { name: "Click or drag a JSON file" }).click();
+  await (
+    await chooser
+  ).setFiles({
+    name: "skip-runner.json",
+    mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify(questions))
+  });
+  await host.getByRole("textbox", { name: "Room name" }).fill("Skip runner regression");
+  await host.getByRole("spinbutton", { name: "Thinking time" }).fill("8");
+  await host.getByRole("button", { name: "Create room", exact: true }).click();
+  await expect(host).toHaveURL(/\/mathex\/app\/manage\?[^#]*id=/);
+  const id = new URL(host.url()).searchParams.get("id")!;
+
+  const player = await host.context().newPage();
+  await visit(player, `/mathex/app/play/${id}`);
+  await player.getByRole("textbox", { name: "Your name" }).fill("Runner");
+  await player.getByRole("button", { name: "Join competition" }).click();
+  await expect(player.getByText("Waiting for the host to start the competition", { exact: true })).toBeVisible();
+  await host.getByRole("button", { name: "Start round", exact: true }).click();
+  await expect(player.getByText("What is 2 + 2?", { exact: true })).toBeVisible();
+  const otherTab = await player.context().newPage();
+  await otherTab.goto(player.url());
+  await otherTab.getByRole("button", { name: "Skip question", exact: true }).click();
+  const otherConfirmation = otherTab.getByRole("alertdialog", { name: "Skip this question?" });
+  await expect(otherConfirmation).toBeVisible();
+  await player.getByRole("button", { name: "Skip question", exact: true }).click();
+  await player
+    .getByRole("alertdialog", { name: "Skip this question?" })
+    .getByRole("button", { name: "Skip question", exact: true })
+    .click();
+
+  const status = player.getByRole("status").filter({ hasText: "Question skipped" });
+  const next = player.getByText("What is 3 + 3?", { exact: true });
+  await expect(status.getByRole("heading", { name: "Runner is fetching your next question..." })).toBeVisible();
+  await expect(otherConfirmation).toBeHidden();
+  await expect(otherTab.getByRole("status").filter({ hasText: "Question skipped" })).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await player.reload({ waitUntil: "domcontentloaded" });
+  await expect(status).toBeVisible();
+  await expect(next).toHaveCount(0);
+  await expect(next).toBeVisible();
+  await expect(status).toHaveCount(0);
+});
+
 for (const theme of ["light", "dark"] as const) {
   test(`host and player complete a real Mathex round in ${theme}`, async ({
     page: host,
@@ -257,6 +305,73 @@ for (const theme of ["light", "dark"] as const) {
       expect(results).toEqual(
         expect.arrayContaining([expect.objectContaining({ name: "CI player", correctCount: 2 })])
       );
+    } finally {
+      await playerContext.close();
+    }
+  });
+}
+
+for (const source of ["drop", "picker", "editor"] as const) {
+  test(`room question source: ${source}`, async ({ page: host, browser, baseURL, isMobile, browserErrors }) => {
+    await host.addInitScript((question) => {
+      localStorage.setItem("mathex-room-set", JSON.stringify({ name: "Saved editor set", questions: [question] }));
+    }, questions[0]);
+    await visit(host, "/mathex/app/create");
+
+    const editor = host.getByRole("button", { name: /Use set from editor/ });
+    const upload = host.getByRole("button", { name: "Click or drag a JSON file" });
+    const createRoom = host.getByRole("button", { name: "Create room", exact: true });
+    await expect(editor).toBeVisible();
+    await host.getByRole("textbox", { name: "Room name" }).fill("Question source regression");
+    await expect(createRoom).toBeEnabled();
+
+    const contents = JSON.stringify({ questions: [questions[1]] });
+    if (source === "picker") {
+      const chooser = host.waitForEvent("filechooser");
+      await upload.click();
+      await (await chooser).setFiles({ name: "questions.txt", mimeType: "text/plain", buffer: Buffer.from(contents) });
+    } else {
+      const dropFile = (name: string, type: string) =>
+        upload.evaluate(
+          (button, { name, type, contents }) => {
+            const dataTransfer = new DataTransfer();
+            dataTransfer.items.add(new File([contents], name, { type }));
+            button.dispatchEvent(new DragEvent("drop", { dataTransfer, bubbles: true, cancelable: true }));
+          },
+          { name, type, contents }
+        );
+      await dropFile("questions.txt", "text/plain");
+      await expect(upload).toBeVisible();
+      await expect(createRoom).toBeEnabled();
+      await dropFile("questions.json", "application/json");
+    }
+    const selectedFile = source === "picker" ? /questions\.txt\s+1 question$/ : /questions\.json\s+1 question$/;
+    await expect(host.getByRole("button", { name: selectedFile })).toBeVisible();
+    if (source === "editor") await editor.click();
+
+    await createRoom.click();
+    await expect(host).toHaveURL(/\/mathex\/app\/manage\?[^#]*id=/);
+    const id = new URL(host.url()).searchParams.get("id");
+    expect(id).toMatch(/^\d{6}$/);
+
+    const playerContext = await browser.newContext({
+      baseURL,
+      viewport: host.viewportSize(),
+      isMobile,
+      hasTouch: isMobile,
+      reducedMotion: "reduce"
+    });
+    try {
+      const player = await playerContext.newPage();
+      player.on("pageerror", (error) => browserErrors.push(`player: ${error.message}`));
+      await visit(player, `/mathex/app/play/${id}`);
+      await player.getByRole("textbox", { name: "Your name" }).fill("CI player");
+      await player.getByRole("button", { name: "Join competition" }).press("Enter");
+      await expect(player.getByText("Waiting for the host to start the competition", { exact: true })).toBeVisible();
+      await expect(host.getByText("CI player", { exact: true })).toBeVisible();
+      await host.getByRole("button", { name: "Start round", exact: true }).click();
+      const prompt = source === "editor" ? "What is 2 + 2?" : "What is 3 + 3?";
+      await expect(player.getByText(prompt, { exact: true })).toBeVisible();
     } finally {
       await playerContext.close();
     }
