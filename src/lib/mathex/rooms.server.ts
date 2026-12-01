@@ -46,14 +46,13 @@ export class RoomStore {
             null,
           chat: Array.isArray(stored.chat) ? stored.chat.slice(-200) : []
         };
-        // A deadline that passed while the server was down finishes the room
-        // now, so clients never see a live round with a past deadline.
+        // Finish overdue rounds at the saved deadline so downtime does not count.
         if (room.state === "started" && room.endsAt !== null && room.endsAt <= Date.now()) {
+          const deadline = room.endsAt;
           room.state = "finished";
           room.endsAt = null;
-          const now = Date.now();
           for (const player of room.players.values()) {
-            if (player.startingTime !== null) player.finishingTime ??= now;
+            if (player.startingTime !== null) player.finishingTime ??= deadline;
             player.isRunning = false;
             player.runningUntil = null;
           }
