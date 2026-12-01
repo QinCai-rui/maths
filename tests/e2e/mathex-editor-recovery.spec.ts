@@ -27,6 +27,8 @@ async function holdEdits(page: Page) {
 async function networkSwitch(page: Page) {
   let offline = false;
   let dropReplyFor: "updateQuestion" | "applyClientHistory" | undefined;
+  let holdCoverSend = false;
+  let heldCoverSend: (() => void) | undefined;
   let closeSocket: (() => Promise<void>) | undefined;
   page.on("request", (request) => {
     if (request.isNavigationRequest() && request.resourceType() === "document") closeSocket = undefined;
@@ -37,12 +39,17 @@ async function networkSwitch(page: Page) {
     const server = client.connectToServer();
     let droppedReply: string | undefined;
     client.onMessage((message) => {
-      if (dropReplyFor && typeof message === "string") {
-        const packet = message.match(/^42\/set-collaboration,(\d+)\["(updateQuestion|applyClientHistory)",/);
-        if (packet?.[2] === dropReplyFor) {
-          droppedReply = `43/set-collaboration,${packet[1]}[`;
-          dropReplyFor = undefined;
-        }
+      const packet =
+        typeof message === "string" &&
+        message.match(/^42\/set-collaboration,(\d+)\["(updateQuestion|applyClientHistory)",/);
+      if (packet && holdCoverSend && packet[2] === "applyClientHistory") {
+        holdCoverSend = false;
+        heldCoverSend = () => server.send(message);
+        return;
+      }
+      if (packet && packet[2] === dropReplyFor) {
+        droppedReply = `43/set-collaboration,${packet[1]}[`;
+        dropReplyFor = undefined;
       }
       server.send(message);
       // Engine.IO sends this after completing its upgrade from HTTP polling.
@@ -64,6 +71,14 @@ async function networkSwitch(page: Page) {
     async loseNextReply(event: NonNullable<typeof dropReplyFor>) {
       await expect.poll(() => Boolean(closeSocket)).toBe(true);
       dropReplyFor = event;
+    },
+    async holdNextCoverSend() {
+      await expect.poll(() => Boolean(closeSocket)).toBe(true);
+      holdCoverSend = true;
+      return async () => {
+        await expect.poll(() => Boolean(heldCoverSend)).toBe(true);
+        return heldCoverSend!;
+      };
     },
     async cut() {
       await expect.poll(() => Boolean(closeSocket)).toBe(true);
@@ -231,16 +246,24 @@ test("two authors can recover unsent live edits without overwriting newer conten
 
     const unsentTitle = "Geometry awards";
     const newerTitle = "Geometry playoff";
-    await holdEdits(host);
-    await hostTitle.fill(unsentTitle);
-    await expect(unsynced(host)).toBeVisible();
     const joined = await creator
       .timeout(5_000)
       .emitWithAck("joinSession", { sessionToken, hostToken, displayName: "Lee" });
     expect(joined.ok, joined.error).toBe(true);
+    // A peer saves the same title as the delayed request. The server must reject the stale request,
+    // and its rejected value must not become the baseline for the author's next draft.
+    const waitForCoverSend = await hostNetwork.holdNextCoverSend();
+    await hostTitle.fill(newerTitle);
+    const sendCover = await waitForCoverSend();
+    await hostTitle.fill(unsentTitle);
+    await expect(unsynced(host)).toBeVisible();
     const saved = await creator.timeout(5_000).emitWithAck("updateMetadata", { name: newerTitle, instructions: "" });
     expect(saved.ok, saved.error).toBe(true);
     await expect(authorTitle).toHaveValue(newerTitle);
+    sendCover();
+    await expect(host.getByText("Cannot apply this operation: this section has changed")).toBeVisible();
+    const added = await creator.timeout(5_000).emitWithAck("addQuestion", {});
+    expect(added.ok, added.error).toBe(true);
     await host.reload();
     await expect(host.getByRole("textbox", { name: "Set title", exact: true })).toHaveValue(newerTitle);
     const coverConflict = await reviewDrafts(host);

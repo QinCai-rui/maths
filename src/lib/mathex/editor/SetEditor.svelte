@@ -31,7 +31,7 @@
   import { fade, slide } from "svelte/transition";
   import { EASE, ms, pop, sheetIn } from "./motion.js";
   import { SvelteMap } from "svelte/reactivity";
-  import { DraftPdfOptions } from "#lib/mathex/collaborative-set.schemas.js";
+  import { CollaborativeSetDraft, DraftPdfOptions, DraftQuestion } from "#lib/mathex/collaborative-set.schemas.js";
   import { readLiveDrafts, writeLiveDrafts, type CoverDetails, type LiveDraft } from "./live-edit-recovery.js";
   import {
     ArrowDown,
@@ -83,6 +83,7 @@
   const MAX_QUESTIONS = 100;
   const QUESTION_SEND_DELAY_MS = 300;
   const SETTINGS_SEND_DELAY_MS = 600;
+  const CoverDraft = CollaborativeSetDraft.omit({ questions: true });
   const emptyQuestion = (): DraftQuestionValue => ({
     contents: "",
     solutions: [],
@@ -165,10 +166,16 @@
   const serverQuestions = new SvelteMap<string, string>();
   const sentDrafts = new Map<string, LiveDraft>();
   const liveEditTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  const releasedEdits = new Map<
+  const releasedEdits = new SvelteMap<
     string,
-    { transaction: NonNullable<typeof liveTransaction>; done: Promise<void>; resolve: () => void }
+    {
+      transaction: NonNullable<typeof liveTransaction>;
+      acceptedQuestion: string | undefined;
+      done: Promise<void>;
+      resolve: () => void;
+    }
   >();
+  let reviewableDrafts = $derived(liveDrafts.filter((draft) => draft.recoverable || recoveryStorageFailed));
 
   // ── UI state ──────────────────────────────────────────────────────────────
   let root = $state<HTMLElement | null>(null);
@@ -291,11 +298,10 @@
 
   let isHost = $derived(hostSession);
   let canEditSet = $derived(!sessionToken || (liveReady && isHost && sessionStatus === "active"));
-  let canUndo = $derived(undoHistory.some((entry) => entry.status === "applied"));
-  let canRedo = $derived(undoHistory.some((entry) => entry.status === "undone"));
-  let historyAvailable = $derived(!sessionToken || (liveReady && !historyBusy && !pendingDraft("details")));
   let lastUndo = $derived([...undoHistory].reverse().find((entry) => entry.status === "applied"));
   let nextRedo = $derived(undoHistory.find((entry) => entry.status === "undone"));
+  let canUndo = $derived(!!lastUndo && historyAvailable(lastUndo));
+  let canRedo = $derived(!!nextRedo && historyAvailable(nextRedo));
   let sessionUrl = $derived(
     sessionToken && typeof window !== "undefined"
       ? `${window.location.origin}/mathex/app/create/editor/${sessionToken}`
@@ -339,6 +345,15 @@
 
   function sameValue(left: unknown, right: unknown) {
     return JSON.stringify(left) === JSON.stringify(right);
+  }
+
+  function historyAvailable(entry: HistoryEntry) {
+    if (!sessionToken) return true;
+    if (!liveReady || historyBusy) return false;
+    const cover = pendingDraft("details");
+    if (!cover) return true;
+    // Invalid print settings stay editable without blocking history for another section.
+    return entry.target.type !== "details" && !cover.sent?.length && !DraftPdfOptions.safeParse(pdfOptions).success;
   }
 
   function localChange(before: CollaborativeSetSnapshot, after: CollaborativeSetSnapshot) {
@@ -419,14 +434,9 @@
       const { questionId } = transaction.target;
       const index = after.questions.findIndex(({ id }) => id === questionId);
       if (index < 0) return;
+      const before = transaction.before.questions.find(({ id }) => id === questionId);
+      if (!before || JSON.stringify(plainQuestion(before)) === acceptedQuestion) return;
       after.questions[index] = { id: questionId, ...JSON.parse(acceptedQuestion) };
-      if (
-        sameValue(
-          transaction.before.questions.find(({ id }) => id === questionId),
-          after.questions[index]
-        )
-      )
-        return;
     }
     if (!sameValue(transaction.before, after)) {
       undoHistory = [
@@ -939,20 +949,31 @@
   function draftHistory(draft: LiveDraft) {
     const target: ApplyClientHistoryTarget =
       draft.section === "details" ? { type: "details" } : { type: "question", questionId: draft.section };
-    const snapshot = (value: string): CollaborativeSetSnapshot => ({
-      sessionToken: sessionToken!,
-      status: "active",
-      updatedAt: 0,
-      name: "",
-      instructions: "",
-      pdfOptions: defaultPdfOptions(),
-      ...(target.type === "details" ? (JSON.parse(value) as CoverDetails) : {}),
-      questions: target.type === "details" ? [] : [{ id: target.questionId, ...JSON.parse(value) }]
-    });
-    return { target, expected: snapshot(draft.before), desired: snapshot(draft.after) };
+    const snapshot = (value: string): CollaborativeSetSnapshot => {
+      const base: CollaborativeSetSnapshot = {
+        sessionToken: sessionToken!,
+        status: "active",
+        updatedAt: 0,
+        name: "",
+        instructions: "",
+        pdfOptions: defaultPdfOptions(),
+        questions: []
+      };
+      const parsed: unknown = JSON.parse(value);
+      if (target.type === "details") return { ...base, ...CoverDraft.parse(parsed) };
+      return { ...base, questions: [{ id: target.questionId, ...DraftQuestion.parse(parsed) }] };
+    };
+    try {
+      return { target, expected: snapshot(draft.before), desired: snapshot(draft.after) };
+    } catch {
+      return null;
+    }
   }
 
-  function rememberDraftHistory({ target, expected, desired }: ReturnType<typeof draftHistory>, summary: string) {
+  function rememberDraftHistory(
+    { target, expected, desired }: NonNullable<ReturnType<typeof draftHistory>>,
+    summary: string
+  ) {
     undoHistory = [
       ...undoHistory.filter(({ status }) => status !== "undone"),
       { target, before: expected, after: desired, summary, status: "applied" as const }
@@ -970,7 +991,7 @@
     // before sending more cover edits. Question packets are ordered under the same lock.
     if (details ? !canEditSet || !!sent : !ownedLocks[section] || sent?.after === draft.after) return;
     const history = details ? draftHistory(draft) : null;
-    if (history && !DraftPdfOptions.safeParse(history.desired.pdfOptions).success) return;
+    if (details && !history) return;
     const edit = { id: crypto.randomUUID(), value: draft.after };
     const dispatched = { ...draft, sent: [...(draft.sent ?? []), edit] };
     sentDrafts.set(section, dispatched);
@@ -981,11 +1002,19 @@
       const latest = sentDrafts.get(section) === dispatched;
       if (latest) sentDrafts.delete(section);
       if (error || !result?.ok) {
+        if (result?.ok === false) {
+          // A rejected send cannot explain the server value, even if a peer saved identical text.
+          setLiveDrafts(
+            liveDrafts.map((item) =>
+              item.id === draft.id ? { ...item, sent: item.sent?.filter(({ id }) => id !== edit.id) } : item
+            )
+          );
+        }
         if (!latest) return;
         parkLiveDrafts(section);
-        finishReleasedEdit(section, serverQuestions.get(section));
+        finishReleasedEdit(section);
         if (details) {
-          if (lastServerMetadata) receiveLiveValue(section, lastServerMetadata);
+          if (!result && lastServerMetadata) receiveLiveValue(section, lastServerMetadata);
           showServerDetails();
         } else {
           if (liveTransaction?.target.type === "question" && liveTransaction.target.questionId === section) {
@@ -999,7 +1028,11 @@
         toast.error(result && !result.ok ? result.error : "The live edit was not confirmed. Review your draft.");
         return;
       }
-      if (!details) serverQuestions.set(section, draft.after);
+      if (!details) {
+        serverQuestions.set(section, draft.after);
+        const released = releasedEdits.get(section);
+        if (released) released.acceptedQuestion = draft.after;
+      }
       const current = liveDrafts.find(({ id }) => id === draft.id);
       if (current) {
         if (latest && current.after === draft.after) removeLiveDraft(draft.id);
@@ -1010,7 +1043,7 @@
           );
         }
       }
-      if (latest) finishReleasedEdit(section, draft.after);
+      if (latest) finishReleasedEdit(section);
       if (history) {
         rememberDraftHistory(history, "edit cover and settings");
         if (!liveEditTimers.has(section)) sendLiveEdit(section);
@@ -1025,10 +1058,23 @@
   }
 
   function canRestoreDraft(draft: LiveDraft) {
-    if (!liveReady || restoring || acquiringQuestionId || historyBusy || sessionStatus !== "active") return false;
+    if (
+      !draft.recoverable ||
+      !liveReady ||
+      restoring ||
+      acquiringQuestionId ||
+      historyBusy ||
+      sessionStatus !== "active"
+    )
+      return false;
     if (pendingDraft(draft.section)) return false;
-    if (draft.section === "details") return isHost && coverDraftValue() === draft.before;
-    return serverQuestions.get(draft.section) === draft.before && !lockedByOther(draft.section);
+    if (draft.section === "details") return isHost && coverDraftValue() === draft.before && !!draftHistory(draft);
+    return (
+      serverQuestions.get(draft.section) === draft.before &&
+      !lockedByOther(draft.section) &&
+      !releasedEdits.has(draft.section) &&
+      !!draftHistory(draft)
+    );
   }
 
   function draftConflicts(draft: LiveDraft) {
@@ -1040,12 +1086,13 @@
   async function restoreDraft(draft: LiveDraft) {
     const client = socket;
     if (!client || !canRestoreDraft(draft)) return;
+    const history = draftHistory(draft);
+    if (!history) return;
     const connectionId = client.id;
     const questionId = draft.section === "details" ? null : draft.section;
     let acquired = false;
     restoring = true;
     try {
-      const history = draftHistory(draft);
       finishLiveEdit();
       if (questionId) {
         const result = await client.timeout(8_000).emitWithAck("acquireLock", { questionId });
@@ -1105,7 +1152,12 @@
     if (liveTransaction?.target.type === "question" && liveTransaction.target.questionId === questionId) {
       if (sentDrafts.has(questionId)) {
         const { promise, resolve } = Promise.withResolvers<void>();
-        releasedEdits.set(questionId, { transaction: liveTransaction, done: promise, resolve });
+        releasedEdits.set(questionId, {
+          transaction: liveTransaction,
+          acceptedQuestion: serverQuestions.get(questionId),
+          done: promise,
+          resolve
+        });
         liveTransaction = null;
       } else commitLiveTransaction(serverQuestions.get(questionId));
     }
@@ -1113,11 +1165,11 @@
     ownedLocks = { ...ownedLocks, [questionId]: false };
   }
 
-  function finishReleasedEdit(questionId: string, acceptedQuestion?: string) {
+  function finishReleasedEdit(questionId: string) {
     const released = releasedEdits.get(questionId);
     if (!released) return;
     releasedEdits.delete(questionId);
-    recordLiveTransaction(released.transaction, acceptedQuestion);
+    recordLiveTransaction(released.transaction, released.acceptedQuestion);
     released.resolve();
   }
 
@@ -1149,6 +1201,7 @@
       ownedLocks[questionId] ||
       !loadedQuestionIds[questionId] ||
       acquiringQuestionId ||
+      releasedEdits.has(questionId) ||
       restoring
     )
       return;
@@ -1315,7 +1368,9 @@
     // so undo never uploads every image in the set twice to a small-board server.
     return {
       ...snapshot,
+      name: target.type === "details" ? snapshot.name : "",
       instructions: target.type === "details" ? snapshot.instructions : "",
+      pdfOptions: target.type === "details" ? snapshot.pdfOptions : defaultPdfOptions(),
       questions:
         target.type === "details"
           ? []
@@ -1340,13 +1395,12 @@
     if (sessionToken) {
       finishLiveEdit();
       if (releasedEdits.size) await Promise.all([...releasedEdits.values()].map(({ done }) => done));
-      if (!historyAvailable) return;
     }
     const entry =
       direction === "undo"
         ? [...undoHistory].reverse().find((candidate) => candidate.status === "applied")
         : undoHistory.find((candidate) => candidate.status === "undone");
-    if (entry) step(entry, direction);
+    if (entry && historyAvailable(entry)) step(entry, direction);
   }
 
   // ── Sharing ───────────────────────────────────────────────────────────────
@@ -1658,7 +1712,6 @@
     if (inControl) return;
     if (mod && !event.altKey && (key === "z" || key === "y")) {
       event.preventDefault();
-      if (!historyAvailable) return;
       if (key === "y" || event.shiftKey) {
         if (canRedo) redo();
       } else if (canUndo) undo();
@@ -1816,7 +1869,7 @@
             type="button"
             class="mx-icon"
             onclick={undo}
-            disabled={!canUndo || !historyAvailable}
+            disabled={!canUndo}
             title={lastUndo ? `Undo ${lastUndo.summary} (Ctrl+Z)` : "Nothing to undo"}
             aria-label="Undo"><Undo2 /></button
           >
@@ -1824,7 +1877,7 @@
             type="button"
             class="mx-icon"
             onclick={redo}
-            disabled={!canRedo || !historyAvailable}
+            disabled={!canRedo}
             title={nextRedo ? `Redo ${nextRedo.summary} (Ctrl+Shift+Z)` : "Nothing to redo"}
             aria-label="Redo"><Redo2 /></button
           >
@@ -2029,21 +2082,11 @@
           <div class="mx-mobile-tools">
             {@render themeButton()}
             <span>Theme</span>
-            <button
-              type="button"
-              class="mx-icon"
-              onclick={undo}
-              disabled={!canUndo || !historyAvailable}
-              title="Undo"
-              aria-label="Undo"><Undo2 /></button
+            <button type="button" class="mx-icon" onclick={undo} disabled={!canUndo} title="Undo" aria-label="Undo"
+              ><Undo2 /></button
             >
-            <button
-              type="button"
-              class="mx-icon"
-              onclick={redo}
-              disabled={!canRedo || !historyAvailable}
-              title="Redo"
-              aria-label="Redo"><Redo2 /></button
+            <button type="button" class="mx-icon" onclick={redo} disabled={!canRedo} title="Redo" aria-label="Redo"
+              ><Redo2 /></button
             >
           </div>
         </nav>
@@ -2058,10 +2101,10 @@
 
       <!-- Manuscript -->
       <main class="mx-desk" bind:this={mainScroller}>
-        {#if liveDrafts.some((draft) => draft.recoverable) || recoveryStorageFailed}
+        {#if reviewableDrafts.length || recoveryStorageFailed}
           <div class="mx-banner warn">
             {#if recoveryStorageFailed}<p>This browser could not save or read the recovery drafts.</p>{/if}
-            {#if liveDrafts.some((draft) => draft.recoverable)}
+            {#if reviewableDrafts.length}
               <button type="button" class="underline" onclick={() => (recoveryOpen = true)}
                 >Review unsynced drafts</button
               >
@@ -2229,11 +2272,15 @@
                   type="button"
                   class="mx-claim"
                   onclick={() => focusQuestion(currentQuestion!.id)}
-                  disabled={acquiringQuestionId === currentQuestion.id}
+                  disabled={acquiringQuestionId === currentQuestion.id || releasedEdits.has(currentQuestion.id)}
                   transition:fade={{ duration: ms(150) }}
                 >
                   <span in:pop={{ y: -6 }}
-                    >{acquiringQuestionId === currentQuestion.id ? "Reserving…" : "Click to edit"}</span
+                    >{releasedEdits.has(currentQuestion.id)
+                      ? "Saving…"
+                      : acquiringQuestionId === currentQuestion.id
+                        ? "Reserving…"
+                        : "Click to edit"}</span
                   >
                 </button>
               {/if}
@@ -2349,9 +2396,9 @@
     bind:open={recoveryOpen}
     portal={root}
     title="Unsynced live drafts"
-    description="Drafts stay in this tab across reloads. Restore a draft if its section is unchanged, or copy the draft JSON to keep your edits."
+    description="When browser storage is available, drafts stay in this tab across reloads. Restore a draft if its section is unchanged, or copy the draft JSON to keep your edits."
   >
-    {#each liveDrafts.filter((draft) => draft.recoverable) as draft (draft.id)}
+    {#each reviewableDrafts as draft (draft.id)}
       <section class="grid gap-2 border-b py-3 last:border-b-0">
         <h3 class="font-semibold">{draftLabel(draft)}</h3>
         {#if draftConflicts(draft)}
@@ -2376,7 +2423,12 @@
             Restore draft
           </button>
           <button type="button" class="mx-btn" onclick={() => copy(draftSource(draft), "Draft")}> Copy draft </button>
-          <button type="button" class="mx-btn" disabled={restoring} onclick={() => removeLiveDraft(draft.id)}>
+          <button
+            type="button"
+            class="mx-btn"
+            disabled={restoring || !draft.recoverable}
+            onclick={() => removeLiveDraft(draft.id)}
+          >
             Discard draft
           </button>
         </div>
@@ -2788,7 +2840,7 @@
     flex-wrap: wrap;
     align-items: center;
     gap: 0 0.5rem;
-    flex: none;
+    min-width: min-content;
     color: var(--mx-muted);
     font-size: 0.75rem;
     white-space: nowrap;
