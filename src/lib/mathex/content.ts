@@ -2,7 +2,17 @@ import { renderToString } from "katex";
 import createDOMPurify from "dompurify";
 
 const mathRegex = /\$\$([\s\S]+?)\$\$/g;
-const placeholderRegex = /\uE000(\d+)\uE001/g;
+const tagEnd = String.raw`(?:[^<>"']|"[^"]*"|'[^']*')*>`;
+const htmlTag = String.raw`<\/?[a-z][\w:-]*(?=[\s/>])${tagEnd}`;
+const textBreakTags = "blockquote|br|div|h[1-6]|hr|li|ol|p|pre|ul";
+// An inline opening tag such as <b> is ambiguous inside a formula. A closing
+// tag or a block boundary still prevents pairing delimiters across HTML nodes.
+const textBoundary = String.raw`<!--|</[a-z]|<(?:${textBreakTags})(?=[\s/>])${tagEnd}`;
+// Consume tags and comments first so delimiters in attributes are not treated as text.
+const htmlMathTokens = new RegExp(
+  String.raw`<!--[\s\S]*?-->|${htmlTag}|(\$\$(?:(?!\$\$|${textBoundary})[\s\S])+\$\$)`,
+  "gi"
+);
 
 // Question content is authored by hosts, collaborators and imported sets. It
 // only needs the formatting Quill produces, never stylesheets or inline CSS.
@@ -10,6 +20,18 @@ const CONTENT_POLICY = {
   FORBID_TAGS: ["style"],
   FORBID_ATTR: ["style"]
 };
+
+export function storedMathMatches(text: string) {
+  return text.matchAll(mathRegex);
+}
+
+export function escapeMathForHtml(html: string): string {
+  // A raw less-than sign in a formula can start a tag and swallow the rest of
+  // the prompt. Keep explicit HTML entities, but preserve bare LaTeX ampersands.
+  return html.replace(htmlMathTokens, (token, formula?: string) =>
+    formula ? formula.replace(/&(?!#(?:\d+|x[\da-f]+);|[a-z][a-z\d]*;)/gi, "&amp;").replace(/</g, "&lt;") : token
+  );
+}
 
 export function parseStoredMath(value: string) {
   const match = /^\[scale=(0\.5|0\.75|1|1\.25|1\.5|1\.75|2\.5)\]([\s\S]*)$/.exec(value);
@@ -35,34 +57,10 @@ function renderKatex(value: string): string {
 // the instance on first render so it always binds to the browser window.
 let purifier: ReturnType<typeof createDOMPurify> | null = null;
 
-function sanitize(html: string): string {
-  purifier ??= createDOMPurify(window);
-  return purifier.sanitize(html, CONTENT_POLICY);
-}
-
 export function renderMath(html: string): string {
-  // Protect delimited maths before the HTML parser sees it. A raw less-than
-  // inside $$...$$ would otherwise start a tag and truncate the expression.
-  const expressions: string[] = [];
-  const protectedHtml = html.replace(mathRegex, (_, value: string) => {
-    const index = expressions.push(value) - 1;
-    return `\uE000${index}\uE001`;
-  });
-  const clean = sanitize(protectedHtml);
+  purifier ??= createDOMPurify(window);
   const template = document.createElement("template");
-  template.innerHTML = clean;
-
-  // A formula in an attribute was protected too. Restore its original text
-  // after sanitisation; setting an attribute programmatically is safe.
-  for (const element of template.content.querySelectorAll("*")) {
-    for (const attribute of [...element.attributes]) {
-      if (!attribute.value.includes("\uE000")) continue;
-      attribute.value = attribute.value.replace(
-        placeholderRegex,
-        (_, index: string) => `$$${expressions[Number(index)] ?? ""}$$`
-      );
-    }
-  }
+  template.content.append(purifier.sanitize(escapeMathForHtml(html), { ...CONTENT_POLICY, RETURN_DOM_FRAGMENT: true }));
 
   // Replace maths only in text nodes. Running the replacement over serialized
   // HTML after sanitisation could break out of attribute values.
@@ -72,14 +70,15 @@ export function renderMath(html: string): string {
 
   for (const node of nodes) {
     const value = node.data;
-    if (!value.includes("\uE000")) continue;
+    const matches = [...storedMathMatches(value)];
+    if (!matches.length) continue;
     const fragment = document.createDocumentFragment();
     let offset = 0;
-    for (const match of value.matchAll(placeholderRegex)) {
-      const index = match.index ?? 0;
+    for (const match of matches) {
+      const index = match.index;
       if (index > offset) fragment.append(document.createTextNode(value.slice(offset, index)));
       const holder = document.createElement("span");
-      holder.innerHTML = renderKatex(expressions[Number(match[1])] ?? "");
+      holder.innerHTML = renderKatex(match[1]);
       fragment.append(...holder.childNodes);
       offset = index + match[0].length;
     }
