@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_ROOM_SETTINGS, type Room, type RoomSocketData } from "./schemas";
-import { buildLeaderboard, exportableResults, restorePlayerCounts, sanitizeRoomSettings } from "./room-state";
+import {
+  buildLeaderboard,
+  exportableResults,
+  exportableResultsCsv,
+  restorePlayerCounts,
+  sanitizeRoomSettings,
+  tiedScores
+} from "./room-state";
 
 function player(change: Partial<RoomSocketData> = {}): RoomSocketData {
   return {
@@ -65,6 +72,50 @@ describe("online room state", () => {
     const alice = player({ finishingTime: 5000, correctReachedAtMs: 4000 });
     const bob = player({ playerId: "b", name: "Bob", correctReachedAtMs: 3000 });
     expect(buildLeaderboard(room([alice, bob]))[0].playerId).toBe("b");
+  });
+  test("results export the round time that explains a tie despite reversed finish times", () => {
+    const arlo = player({
+      name: "Arlo",
+      startingTime: 3500,
+      finishingTime: 5500,
+      correctCount: 1,
+      correctReachedAtMs: 3900,
+      skips: 1
+    });
+    const zoe = player({
+      playerId: "z",
+      name: "Zoe",
+      finishingTime: 9500,
+      correctCount: 1,
+      correctReachedAtMs: 2800,
+      skips: 1
+    });
+    const maya = player({
+      playerId: "m",
+      name: "Maya",
+      correctCount: 0,
+      correctReachedAtMs: null,
+      questionsCompleted: 0
+    });
+    const entries = buildLeaderboard(room([arlo, zoe, maya]));
+
+    expect([...tiedScores(entries)]).toEqual([1]);
+    expect(exportableResults(entries)).toMatchObject([
+      { rank: 1, name: "Zoe", totalMs: 8500, scoreReachedMs: 1800 },
+      { rank: 2, name: "Arlo", totalMs: 2000, scoreReachedMs: 2900 },
+      { rank: 3, name: "Maya", totalMs: null, scoreReachedMs: null }
+    ]);
+    expect(exportableResultsCsv(entries).split("\n")).toEqual([
+      "Rank,Name,Correct Answers,Time (ms),Time,Questions Completed,Total Questions,Skips,Time Score Reached (ms)",
+      '1,"Zoe",1,8500,00:08,2,5,1,1800',
+      '2,"Arlo",1,2000,00:02,2,5,1,2900',
+      '3,"Maya",0,DNF,DNF,0,5,0,'
+    ]);
+  });
+  test("equal scores reached at the same time sort by name", () => {
+    const alice = player();
+    const bob = player({ playerId: "b", name: "Bob" });
+    expect(buildLeaderboard(room([bob, alice])).map((entry) => entry.name)).toEqual(["Alice", "Bob"]);
   });
   test("no correct answers sorts by name", () => {
     const alice = player({ correctCount: 0, questionsCompleted: 0, correctReachedAtMs: null });
