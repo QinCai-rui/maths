@@ -447,10 +447,9 @@ export const createWSServer = (base: ServerInstance) => {
       const decidedAt = Date.now();
       later(() => {
         if (!attemptValid()) return;
-        emitToPlayer(room, player, "answerResult", isCorrect);
         player.runningUntil = Date.now() + 900;
 
-        // Let the player see the outcome before presenting the next action.
+        // The attempt can still be canceled during this pause. Report the result only after saving it.
         later(() => {
           if (!attemptValid()) return;
           socket.data = player;
@@ -458,7 +457,6 @@ export const createWSServer = (base: ServerInstance) => {
             player.correctCount++;
             player.questionsCompleted++;
             player.correctReachedAtMs = decidedAt;
-            emitToPlayer(room, player, "alert", "success", "Correct!");
             const correctLog: LogEntry = {
               timestamp: decidedAt,
               playerName: socket.data.name || "Unknown",
@@ -468,6 +466,8 @@ export const createWSServer = (base: ServerInstance) => {
             };
             room.logs.push(correctLog);
             saveRoom(room);
+            emitToPlayer(room, player, "answerResult", true);
+            emitToPlayer(room, player, "alert", "success", "Correct!");
             roomManageNamespace.emit("log", correctLog);
             if (room.settings.endOnPerfectScore && player.correctCount === room.questions.length) {
               emitToPlayer(room, player, "confetti");
@@ -512,7 +512,6 @@ export const createWSServer = (base: ServerInstance) => {
             io.of(`/manage-${room.id}`).emit("playerData", getPlayers(room));
             publishLeaderboard(room);
           } else {
-            emitToPlayer(room, player, "alert", "error", "Wrong!");
             const wrongLog: LogEntry = {
               timestamp: Date.now(),
               playerName: socket.data.name || "Unknown",
@@ -523,6 +522,8 @@ export const createWSServer = (base: ServerInstance) => {
             };
             room.logs.push(wrongLog);
             saveRoom(room);
+            emitToPlayer(room, player, "answerResult", false);
+            emitToPlayer(room, player, "alert", "error", "Wrong!");
             roomManageNamespace.emit("log", wrongLog);
           }
           emitToPlayer(room, player, "stopRunning");

@@ -3,10 +3,11 @@ import { createServer, type Server } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
+import { mock } from "node:test";
 import { Database } from "bun:sqlite";
 import { io, type Socket } from "socket.io-client";
 import { createWSServer } from "./index.server";
-import { DEFAULT_ROOM_SETTINGS, type RoomSettings } from "../lib/mathex/schemas";
+import { DEFAULT_ROOM_SETTINGS, type LeaderboardEntry, type RoomSettings } from "../lib/mathex/schemas";
 import { RoomStore } from "../lib/mathex/rooms.server";
 
 const question = {
@@ -24,15 +25,17 @@ let realtime: ReturnType<typeof createWSServer>;
 let base: string;
 let databasePath: string;
 const previousDatabase = process.env.MATHEX_DB_PATH;
+// Socket waits must still time out when a test controls the game clock.
+const { setTimeout: setEventTimeout, clearTimeout: clearEventTimeout } = globalThis;
 
 function event<T = any>(socket: Socket, name: string, timeout = 4000): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    const timer = setEventTimeout(() => {
       socket.off(name, listener);
       reject(new Error(`Timed out waiting for ${name}`));
     }, timeout);
     const listener = (value: T) => {
-      clearTimeout(timer);
+      clearEventTimeout(timer);
       resolve(value);
     };
     socket.once(name, listener);
@@ -40,13 +43,13 @@ function event<T = any>(socket: Socket, name: string, timeout = 4000): Promise<T
 }
 function eventWhere<T>(socket: Socket, name: string, predicate: (value: T) => boolean, timeout = 4000): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    const timer = setEventTimeout(() => {
       socket.off(name, listener);
       reject(new Error(`Timed out waiting for matching ${name}`));
     }, timeout);
     const listener = (value: T) => {
       if (!predicate(value)) return;
-      clearTimeout(timer);
+      clearEventTimeout(timer);
       socket.off(name, listener);
       resolve(value);
     };
@@ -100,6 +103,22 @@ async function change(host: Socket, value: Partial<RoomSettings>) {
   const updated = event<RoomSettings>(host, "roomSettings");
   host.emit("updateSettings", value);
   return await updated;
+}
+
+function trackAnswerFeedback(socket: Socket) {
+  const feedback: (boolean | string)[] = [];
+  socket.on("answerResult", (correct) => feedback.push(correct));
+  socket.on("alert", (type, message) => {
+    if (type === "success" || type === "error") feedback.push(message);
+  });
+  return feedback;
+}
+
+async function flushPlayerEvents(host: Socket, player: Socket) {
+  // A host alert follows earlier player events on the same socket stream.
+  const checkpoint = eventWhere<string>(player, "alert", (type) => type === "warning");
+  host.emit("alertAll", "warning", "Feedback checkpoint");
+  await checkpoint;
 }
 
 function call<T>(socket: Socket, name: string, ...args: unknown[]): Promise<T> {
@@ -249,6 +268,76 @@ describe("online rooms through real sockets", () => {
     expect(stored.players.get("alice")!.correctCount).toBe(0);
     expect(stored.logs.some((log) => log.type === "correct")).toBe(false);
   });
+  test.each(["deadline", "host finish"])(
+    "%s during the answer settlement window cancels without feedback",
+    async (end) => {
+      const gameTimerMs = end === "deadline" ? 30_000 : null;
+      const { host, id } = await createRoom({ gameTimerMs });
+      const alice = await join(id);
+      const feedback = trackAnswerFeedback(alice);
+      mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+      try {
+        await start(host, alice);
+        if (gameTimerMs !== null) mock.timers.tick(gameTimerMs - 1500);
+        const running = event<number>(alice, "running");
+        alice.emit("answer", 4);
+        expect(await running).toBe(1000);
+        // End the round after thinking time but before the 900 ms settlement timer elapses.
+        mock.timers.tick(1000);
+        mock.timers.tick(200);
+
+        const finished = event(alice, "gameFinish");
+        const standings = eventWhere<LeaderboardEntry[]>(alice, "leaderboard", (entries) =>
+          entries.some((entry) => entry.totalMs !== null)
+        );
+        if (gameTimerMs !== null) mock.timers.tick(300);
+        else host.emit("finish");
+        await finished;
+        expect((await standings)[0]).toMatchObject({ correctCount: 0, questionsCompleted: 0 });
+        mock.timers.tick(900);
+        await flushPlayerEvents(host, alice);
+
+        expect(feedback).toEqual([]);
+        const stored = new RoomStore(databasePath).loadRooms().get(id)!;
+        expect(stored.state).toBe("finished");
+        expect(stored.players.get("alice")).toMatchObject({ correctCount: 0, questionsCompleted: 0 });
+        expect(stored.logs.map((log) => log.type)).toEqual(["submitted"]);
+      } finally {
+        mock.timers.reset();
+      }
+    }
+  );
+  test("correct feedback follows the saved score", async () => {
+    const { host, id } = await createRoom();
+    const alice = await join(id);
+    const feedback = trackAnswerFeedback(alice);
+    const store = new RoomStore(databasePath);
+    mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+    try {
+      await start(host, alice);
+      const running = event(alice, "running");
+      alice.emit("answer", 4);
+      await running;
+      mock.timers.tick(1000);
+      await flushPlayerEvents(host, alice);
+      expect(feedback).toEqual([]);
+      expect(store.loadRooms().get(id)!.players.get("alice")!.correctCount).toBe(0);
+
+      const scoreAtResult = new Promise<number>((resolve) => {
+        alice.once("answerResult", () => resolve(store.loadRooms().get(id)!.players.get("alice")!.correctCount));
+      });
+      const settled = event(alice, "stopRunning");
+      mock.timers.tick(900);
+      await settled;
+      expect(feedback).toEqual([true, "Correct!"]);
+      expect(await scoreAtResult).toBe(1);
+      const stored = store.loadRooms().get(id)!;
+      expect(stored.players.get("alice")).toMatchObject({ correctCount: 1, questionsCompleted: 1, currentQuestion: 2 });
+      expect(stored.logs.map((log) => log.type)).toEqual(["submitted", "correct"]);
+    } finally {
+      mock.timers.reset();
+    }
+  });
   test("removal disconnects the identity and allows a fresh entry", async () => {
     const { host, id } = await createRoom();
     const alice = await join(id);
@@ -344,9 +433,11 @@ describe("online rooms through real sockets", () => {
     const { host, id } = await createRoom({ endOnPerfectScore: true });
     const alice = await join(id);
     await start(host, alice);
+    const feedback = trackAnswerFeedback(alice);
     const wrong = event(alice, "stopRunning");
     alice.emit("answer", 5);
     await wrong;
+    expect(feedback).toEqual([false, "Wrong!"]);
     for (let i = 0; i < 2; i++) {
       const next = event(alice, "newQuestion");
       const settled = event(alice, "stopRunning");

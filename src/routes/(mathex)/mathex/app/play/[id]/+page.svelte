@@ -38,7 +38,6 @@
 
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
   import CircleCheckBig from "@lucide/svelte/icons/circle-check-big";
-  import CircleX from "@lucide/svelte/icons/circle-x";
   import Flag from "@lucide/svelte/icons/flag";
   import Timer from "@lucide/svelte/icons/timer";
   import CircleMinus from "@lucide/svelte/icons/circle-minus";
@@ -143,7 +142,6 @@
   let running: number | false = $state(false);
   let runningDuration = $state(16000);
   let runningVisible = $state(0);
-  let answerFeedback: "correct" | "wrong" | null = $state(null);
   let currentQuestion: {
     number: number;
     content: string;
@@ -218,7 +216,6 @@
       skipConfirmOpen = false;
       answer = null;
       answers = answerGroups.map(() => null);
-      answerFeedback = null;
       currentQuestion = {
         number: questionNumber,
         content: DOMPurify.sanitize(content),
@@ -231,7 +228,6 @@
     }
   );
   socket.on("running", (durationMs: number) => {
-    answerFeedback = null;
     running = Date.now();
     runningDuration = durationMs;
     clearInterval(progressInterval);
@@ -243,7 +239,6 @@
   socket.on("answerResult", (correct) => {
     submittingAnswer = false;
     clearTimeout(answerTimer);
-    answerFeedback = correct ? "correct" : "wrong";
     if (!correct) answer = null;
   });
   socket.on("stopRunning", () => {
@@ -529,32 +524,12 @@
         <div class="min-w-0">
           {#if running}
             <div class="mathex-panel mt-4 p-7 text-center sm:p-9" role="status" aria-live="polite">
-              {#if answerFeedback === "correct"}
-                <div
-                  class="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-                >
-                  <CircleCheckBig class="h-9 w-9" />
-                </div>
-                <p class="mathex-kicker mt-5 text-emerald-600 dark:text-emerald-400">Correct answer</p>
-                <Header size="h3" class="mt-1 text-3xl">Correct</Header>
-                <p class="mt-2 text-sm text-muted-foreground">Loading your next question...</p>
-              {:else if answerFeedback === "wrong"}
-                <div
-                  class="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-destructive/10 text-destructive"
-                >
-                  <CircleX class="h-9 w-9" />
-                </div>
-                <p class="mathex-kicker mt-5 text-destructive">Not quite</p>
-                <Header size="h3" class="mt-1 text-3xl">Not correct</Header>
-                <p class="mt-2 text-sm text-muted-foreground">The question will reopen in a moment.</p>
-              {:else}
-                <p class="mathex-kicker">Answer received</p>
-                <Header size="h3" class="mt-1">Checking your work...</Header>
-                <div class="mt-4 flex items-center gap-3">
-                  <LoaderCircle class="h-5 w-5 animate-spin text-primary" />
-                  <Progress value={runningVisible} class="*:transition-none" />
-                </div>
-              {/if}
+              <p class="mathex-kicker">Answer received</p>
+              <Header size="h3" class="mt-1">Checking your work...</Header>
+              <div class="mt-4 flex items-center gap-3">
+                <LoaderCircle class="h-5 w-5 animate-spin text-primary" />
+                <Progress value={Math.min(runningVisible, 100)} class="*:transition-none" />
+              </div>
             </div>
           {:else}
             <div class="mathex-panel mt-4 p-6 sm:p-9">
