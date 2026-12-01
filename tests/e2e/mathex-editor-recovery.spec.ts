@@ -152,10 +152,17 @@ test("two authors can recover unsent live edits without overwriting newer conten
     await expect(question(host)).toHaveText(reloadDraft);
     await expect(unsynced(author)).toBeHidden();
     await questionRecovery.getByRole("button", { name: "Close", exact: true }).click();
+    if (isMobile) await author.getByRole("button", { name: "Contents", exact: true }).click();
     await author.getByRole("button", { name: "Undo", exact: true }).click();
     await expect(question(host)).toHaveText(acknowledged);
     await author.getByRole("button", { name: "Redo", exact: true }).click();
     await expect(question(host)).toHaveText(reloadDraft);
+    if (isMobile) {
+      await author
+        .getByRole("complementary", { name: "Contents" })
+        .getByRole("button", { name: "Close contents" })
+        .click();
+    }
 
     const disconnectDraft = "How many sides does a hexagon have?";
     const disconnectEditor = await editQuestion(author);
