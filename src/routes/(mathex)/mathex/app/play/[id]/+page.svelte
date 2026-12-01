@@ -576,7 +576,20 @@
               >
                 <div>
                   {#if currentQuestion.requireAllSolutionGroups}
-                    <div class="grid gap-4">
+                    {@const hasMultipleParts = currentQuestion.answerGroups.length > 1}
+                    <div
+                      class="grid gap-4"
+                      role={hasMultipleParts ? "group" : undefined}
+                      aria-label={hasMultipleParts ? "Answer parts" : undefined}
+                      aria-describedby={hasMultipleParts ? "answer-part-order" : undefined}
+                    >
+                      {#if hasMultipleParts}
+                        <p id="answer-part-order" class="text-sm font-medium">
+                          {currentQuestion.solutionOrderMatters
+                            ? "Answer the parts in the order given"
+                            : "Answer the parts in any order"}
+                        </p>
+                      {/if}
                       {#each currentQuestion.answerGroups as answerGroup, index}
                         <div class="grid gap-1.5">
                           <Label for={`answer-${index}`}>Answer {index + 1}</Label>
