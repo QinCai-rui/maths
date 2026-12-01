@@ -89,6 +89,8 @@ describe("renderMath", () => {
 
 test.each([
   ["x<y", "x<y"],
+  ["a<b>c", "a<b>c"],
+  [String.raw`a<b \text{ and } b>c`, String.raw`a<b \text{ and } b>c`],
   ["x < y", "x < y"],
   ["x \\lt y", "x \\lt y"],
   ["x&lt;y", "x<y"],

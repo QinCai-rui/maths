@@ -4,8 +4,10 @@ import createDOMPurify from "dompurify";
 const mathRegex = /\$\$([\s\S]+?)\$\$/g;
 const tagEnd = String.raw`(?:[^<>"']|"[^"]*"|'[^']*')*>`;
 const htmlTag = String.raw`<\/?[a-z][\w:-]*(?=[\s/>])${tagEnd}`;
-const richTextTags = "a|b|blockquote|br|code|div|em|h[1-6]|hr|i|img|li|ol|p|pre|s|span|strike|strong|sub|sup|u|ul";
-const textBoundary = String.raw`<!--|</[a-z]|<(?:${richTextTags})(?=[\s/>])${tagEnd}`;
+const textBreakTags = "blockquote|br|div|h[1-6]|hr|li|ol|p|pre|ul";
+// An inline opening tag such as <b> is ambiguous inside a formula. A closing
+// tag or a block boundary still prevents pairing delimiters across HTML nodes.
+const textBoundary = String.raw`<!--|</[a-z]|<(?:${textBreakTags})(?=[\s/>])${tagEnd}`;
 // Consume tags and comments first so delimiters in attributes are not treated as text.
 const htmlMathTokens = new RegExp(
   String.raw`<!--[\s\S]*?-->|${htmlTag}|(\$\$(?:(?!\$\$|${textBoundary})[\s\S])+\$\$)`,
