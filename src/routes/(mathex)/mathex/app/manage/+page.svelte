@@ -5,7 +5,12 @@
   import RoomOptions from "#lib/mathex/RoomOptions.svelte";
   import RankBadge from "#lib/mathex/RankBadge.svelte";
   import { DEFAULT_ROOM_SETTINGS, type ChatMessage } from "#lib/mathex/schemas.js";
-  import { exportableResults } from "#lib/mathex/room-state.js";
+  import {
+    exportableResults,
+    exportableResultsCsv,
+    ONLINE_STANDINGS_RULE,
+    tiedScores
+  } from "#lib/mathex/room-state.js";
 
   import type { Socket } from "socket.io-client";
   import { io } from "#lib/mathex/connection.js";
@@ -164,6 +169,7 @@
 
   let leaderboard: LeaderboardEntry[] = $state([]);
   socket.on("leaderboard", (data) => (leaderboard = data));
+  const tiedCorrectCounts = $derived(tiedScores(leaderboard));
 
   let exportFormat: "json" | "csv" = $state("json");
 
@@ -214,13 +220,7 @@
       filename = `mathex-results-${roomId}.json`;
       mimeType = "application/json";
     } else {
-      const header = "Rank,Name,Correct Answers,Time (ms),Time,Questions Completed,Total Questions,Skips";
-      const csvText = (value: string) => `"${value.replace(/^[=+@\-\t\r]/, "'$&").replaceAll('"', '""')}"`;
-      const rows = leaderboard.map(
-        (e) =>
-          `${e.rank},${csvText(e.name)},${e.correctCount},${e.totalMs ?? "DNF"},${e.totalMs !== null ? msToMinutesAndSeconds(e.totalMs) : "DNF"},${e.questionsCompleted},${e.totalQuestions},${e.skips}`
-      );
-      content = [header, ...rows].join("\n");
+      content = exportableResultsCsv(leaderboard);
       filename = `mathex-results-${roomId}.csv`;
       mimeType = "text/csv";
     }
@@ -541,6 +541,7 @@
                     <Button variant="outline" size="sm" onclick={exportScores}>Export</Button>
                   </div>
                 </div>
+                <p class="mt-2 text-xs text-muted-foreground">{ONLINE_STANDINGS_RULE}</p>
                 <div class="mt-4 flex max-h-64 flex-col gap-1.5 overflow-y-auto scrollbar-thin">
                   {#each leaderboard as entry (entry.playerId)}
                     <div
@@ -560,10 +561,17 @@
                           {entry.visibilityFlags}
                         </span>
                       {/if}
-                      <span class="shrink-0 text-xs text-muted-foreground">
-                        {entry.correctCount}
-                        correct, {entry.totalMs !== null ? msToMinutesAndSeconds(entry.totalMs) : "Not started"}
-                      </span>
+                      <div class="shrink-0 text-right text-xs text-muted-foreground">
+                        <div>{entry.correctCount} correct</div>
+                        <div>
+                          {entry.totalMs !== null
+                            ? `Finish time: ${msToMinutesAndSeconds(entry.totalMs)}`
+                            : "Not started"}
+                        </div>
+                        {#if entry.scoreReachedMs != null && tiedCorrectCounts.has(entry.correctCount)}
+                          <div>Time score reached: {(entry.scoreReachedMs / 1000).toFixed(3)}s</div>
+                        {/if}
+                      </div>
                     </div>
                   {/each}
                 </div>
