@@ -30,7 +30,12 @@ import { verifyConnection } from "../lib/mathex/verification.server";
 
 import { createHash, randomBytes, randomInt } from "crypto";
 import { RoomStore } from "../lib/mathex/rooms.server";
-import { buildLeaderboard, sortedPlayers as getPlayers, sanitizeRoomSettings } from "../lib/mathex/room-state";
+import {
+  buildLeaderboard,
+  closeAwayInterval,
+  sortedPlayers as getPlayers,
+  sanitizeRoomSettings
+} from "../lib/mathex/room-state";
 import { checkSolution } from "../lib/mathex/answer-matching";
 import { registerPhysicalCompetitionServer } from "./physical.server";
 import { registerSetShareServer } from "./set-share.server";
@@ -483,7 +488,7 @@ export const createWSServer = (base: ServerInstance) => {
               return;
             }
             if (socket.data.currentQuestion >= room.questions.length) {
-              socket.data.finishingTime = Date.now();
+              recordPlayerFinish(room, player);
               emitToPlayer(room, player, "alert", "success", "You have completed the questions!");
               emitToPlayer(room, player, "gameFinish");
               emitToPlayer(room, player, "confetti");
@@ -573,10 +578,13 @@ export const createWSServer = (base: ServerInstance) => {
         scheduleSkipTrip(room, player);
       } else {
         const finishLog: LogEntry = { ...skipLog, type: "finished" };
+        const visibilityLog = closeAwayInterval(player, skippedAt, "finished");
         room.logs.push(skipLog, finishLog);
+        if (visibilityLog) room.logs.push(visibilityLog);
         saveRoom(room);
         roomManageNamespace.emit("log", skipLog);
         roomManageNamespace.emit("log", finishLog);
+        if (visibilityLog) roomManageNamespace.emit("log", visibilityLog);
         roomManageNamespace.emit("alert", "info", `${player.name} has finished (skipped last question)`);
         emitToPlayer(room, player, "gameFinish");
         emitToPlayer(room, player, "leaderboard", playerLeaderboard(room));
@@ -611,37 +619,34 @@ export const createWSServer = (base: ServerInstance) => {
     });
     socket.on("visibilityChange", (hidden) => {
       if (typeof hidden !== "boolean") return;
-      if (!room.visibilityTracking || room.state !== "started" || !isMember(room, socket.data)) return;
+      const player = socket.data;
+      const now = Date.now();
+      if (
+        !room.visibilityTracking ||
+        room.state !== "started" ||
+        (room.endsAt !== null && room.endsAt <= now) ||
+        player.finishingTime !== null ||
+        !isMember(room, player)
+      )
+        return;
 
-      if (hidden && !socket.data.awaySince) {
-        socket.data.awaySince = Date.now();
-        socket.data.visibilityFlags++;
-        const log: LogEntry = {
-          timestamp: socket.data.awaySince,
-          playerName: socket.data.name || "Unknown",
-          playerId: socket.data.playerId!,
+      if (hidden) {
+        if (player.awaySince != null) return;
+        player.awaySince = now;
+        player.visibilityFlags++;
+        appendLog(room, {
+          timestamp: player.awaySince,
+          playerName: player.name || "Unknown",
+          playerId: player.playerId!,
           type: "visibility",
-          questionNumber: socket.data.currentQuestion,
+          questionNumber: player.currentQuestion,
           detail: "left the game tab"
-        };
-        room.logs.push(log);
-        saveRoom(room);
-        roomManageNamespace.emit("log", log);
-        roomManageNamespace.emit("playerData", getPlayers(room));
-      } else if (!hidden && socket.data.awaySince) {
-        const awayMs = Date.now() - socket.data.awaySince;
-        socket.data.awaySince = null;
-        const log: LogEntry = {
-          timestamp: Date.now(),
-          playerName: socket.data.name || "Unknown",
-          playerId: socket.data.playerId!,
-          type: "visibility",
-          questionNumber: socket.data.currentQuestion,
-          detail: `returned after ${Math.ceil(awayMs / 1000)}s away`
-        };
-        room.logs.push(log);
-        saveRoom(room);
-        roomManageNamespace.emit("log", log);
+        });
+        publishPlayers(room);
+      } else {
+        const log = closeAwayInterval(player, now, "returned");
+        if (!log) return;
+        appendLog(room, log);
         socket.emit(
           "alert",
           "info",
@@ -718,6 +723,12 @@ export const createWSServer = (base: ServerInstance) => {
     room.logs.push(entry);
     saveRoom(room);
     io.of(`/manage-${room.id}`).emit("log", entry);
+  }
+
+  function recordPlayerFinish(room: Room, player: RoomSocketData) {
+    player.finishingTime = Date.now();
+    const log = closeAwayInterval(player, player.finishingTime, "finished");
+    if (log) appendLog(room, log);
   }
 
   function publishPlayers(room: Room) {
@@ -806,22 +817,31 @@ export const createWSServer = (base: ServerInstance) => {
   function finishRoom(room: Room, message: string) {
     if (room.state !== "started") return;
     clearEndTimer(room.id);
+    const now = Date.now();
+    const cutoff = Math.min(now, room.endsAt ?? now);
     room.state = "finished";
     room.endsAt = null;
-    const now = Date.now();
+    const visibilityLogs: LogEntry[] = [];
     for (const player of room.players.values()) {
-      if (player.startingTime !== null) player.finishingTime ??= now;
+      if (player.startingTime !== null) player.finishingTime ??= cutoff;
+      const log = closeAwayInterval(player, player.finishingTime ?? cutoff, "finished");
+      if (log) {
+        room.logs.push(log);
+        visibilityLogs.push(log);
+      }
       player.isRunning = false;
       player.runningUntil = null;
       clearSkipTrip(player);
     }
     saveRoom(room);
+    const roomManageNamespace = io.of(`/manage-${room.id}`);
+    for (const log of visibilityLogs) roomManageNamespace.emit("log", log);
     emitToMembers(room, "alert", "info", message);
     emitToMembers(room, "stopRunning");
     emitToMembers(room, "gameFinish");
     emitToMembers(room, "gameEndsAt", null);
-    io.of(`/manage-${room.id}`).emit("state", room.state);
-    io.of(`/manage-${room.id}`).emit("gameEndsAt", null);
+    roomManageNamespace.emit("state", room.state);
+    roomManageNamespace.emit("gameEndsAt", null);
     publishPlayers(room);
     publishLeaderboard(room);
   }
