@@ -90,6 +90,8 @@ export interface LeaderboardEntry {
   visibilityFlags: number;
   skips: number;
   correctCount: number;
+  /** Milliseconds from the round start to the most recent correct answer. */
+  scoreReachedMs: number | null;
 }
 
 export interface RoomCreateClientToServerEvents {
