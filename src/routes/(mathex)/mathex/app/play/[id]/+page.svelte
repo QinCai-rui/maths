@@ -130,7 +130,9 @@
   });
 
   $effect(() => {
-    const reportVisibility = () => socket.emit("visibilityChange", document.hidden);
+    const reportVisibility = () => {
+      if (gameState !== "finished") socket.emit("visibilityChange", document.hidden);
+    };
     document.addEventListener("visibilitychange", reportVisibility);
     return () => document.removeEventListener("visibilitychange", reportVisibility);
   });
