@@ -131,7 +131,9 @@
   });
 
   $effect(() => {
-    const reportVisibility = () => socket.emit("visibilityChange", document.hidden);
+    const reportVisibility = () => {
+      if (gameState !== "finished") socket.emit("visibilityChange", document.hidden);
+    };
     document.addEventListener("visibilitychange", reportVisibility);
     return () => document.removeEventListener("visibilitychange", reportVisibility);
   });
@@ -144,6 +146,7 @@
   let running: number | false = $state(false);
   let runningDuration = $state(16000);
   let runningVisible = $state(0);
+  let skippedQuestion: number | undefined = $state(undefined);
   let answerFeedback: "correct" | "wrong" | null = $state(null);
   let currentQuestion: {
     number: number;
@@ -231,10 +234,13 @@
       running = false;
     }
   );
-  socket.on("running", (durationMs: number) => {
+  socket.on("running", (durationMs, skippedQuestionNumber) => {
     answerFeedback = null;
+    skippedQuestion = skippedQuestionNumber;
+    if (skippedQuestionNumber !== undefined) skipQuestionNumber = null;
     running = Date.now();
-    runningDuration = durationMs;
+    runningDuration = Math.max(1, durationMs);
+    runningVisible = 0;
     clearInterval(progressInterval);
     progressInterval = setInterval(() => {
       if (running) runningVisible = ((Date.now() - running) / runningDuration) * 100;
@@ -472,6 +478,7 @@
       </span>
     </div>
   {:else if gameState === "started"}
+    {@const displayQuestionNumber = (running ? skippedQuestion : undefined) ?? currentQuestion.number}
     <div class="mx-auto w-full {panel ? 'max-w-6xl' : 'max-w-3xl'}">
       <header class="mathex-panel flex items-center justify-between p-3.5 sm:p-4">
         <div class="flex items-center gap-3">
@@ -498,12 +505,12 @@
         </div>
         <div class="text-right">
           <p class="text-sm font-bold">
-            Question {currentQuestion.number}<span class="text-muted-foreground"> / {questionCount}</span>
+            Question {displayQuestionNumber}<span class="text-muted-foreground"> / {questionCount}</span>
           </p>
           <div class="mt-2 h-1.5 w-24 overflow-hidden rounded-full bg-muted">
             <div
               class="h-full rounded-full bg-primary"
-              style={`width: ${(currentQuestion.number / questionCount) * 100}%`}
+              style={`width: ${(displayQuestionNumber / questionCount) * 100}%`}
             ></div>
           </div>
         </div>
@@ -561,8 +568,13 @@
                 <Header size="h3" class="mt-1 text-3xl">Not correct</Header>
                 <p class="mt-2 text-sm text-muted-foreground">The question will reopen in a moment.</p>
               {:else}
-                <p class="mathex-kicker">Answer received</p>
-                <Header size="h3" class="mt-1">Checking your work...</Header>
+                {#if skippedQuestion !== undefined}
+                  <p class="mathex-kicker">Question skipped</p>
+                  <Header size="h3" class="mt-1">Runner is fetching your next question...</Header>
+                {:else}
+                  <p class="mathex-kicker">Answer received</p>
+                  <Header size="h3" class="mt-1">Checking your work...</Header>
+                {/if}
                 <div class="mt-4 flex items-center gap-3">
                   <LoaderCircle class="h-5 w-5 animate-spin text-primary" />
                   <Progress value={runningVisible} class="*:transition-none" />
