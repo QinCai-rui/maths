@@ -5,6 +5,13 @@ import { expect, test, visit } from "./fixtures";
 const question = (page: Page) => page.locator('.ql-editor[aria-label="Question text"]');
 const unsynced = (page: Page) => page.getByText("Unsynced changes", { exact: true });
 
+async function editQuestion(page: Page) {
+  await page.getByRole("button", { name: "Click to edit" }).click();
+  const editor = question(page).and(page.locator('[contenteditable="true"]'));
+  await expect(editor).toBeVisible();
+  return editor;
+}
+
 async function holdEdits(page: Page) {
   // Keep the editor's two debounce timers from sending while the test interrupts it.
   await page.evaluate(() => {
@@ -21,8 +28,8 @@ async function networkSwitch(page: Page) {
   let offline = false;
   let dropNextQuestionReply = false;
   let closeSocket: (() => Promise<void>) | undefined;
-  page.on("framenavigated", (frame) => {
-    if (frame === page.mainFrame()) closeSocket = undefined;
+  page.on("request", (request) => {
+    if (request.isNavigationRequest() && request.resourceType() === "document") closeSocket = undefined;
   });
   await page.route("**/socket.io/**", (route) => (offline ? route.abort() : route.continue()));
   await page.routeWebSocket(/\/socket\.io\//, (client) => {
@@ -111,8 +118,7 @@ test("two authors can recover unsent live edits without overwriting newer conten
     await author.getByRole("textbox", { name: "Your name" }).fill("Jae");
     await author.getByRole("button", { name: "Join", exact: true }).click();
 
-    await author.getByRole("button", { name: "Click to edit" }).click();
-    await question(author).fill(acknowledged);
+    await (await editQuestion(author)).fill(acknowledged);
     await expect(question(host)).toHaveText(acknowledged);
     await expect(unsynced(author)).toBeHidden();
     await author.reload();
@@ -120,12 +126,12 @@ test("two authors can recover unsent live edits without overwriting newer conten
     await expect(author.getByRole("button", { name: "Review unsynced drafts" })).toBeHidden();
 
     const acceptedWithoutReply = "How many sides does a square have?";
-    await author.getByRole("button", { name: "Click to edit" }).click();
+    const authorEditor = await editQuestion(author);
     await network.loseNextQuestionReply();
-    await question(author).fill(acceptedWithoutReply);
+    await authorEditor.fill(acceptedWithoutReply);
     await expect(question(host)).toHaveText(acceptedWithoutReply);
     await holdEdits(author);
-    await question(author).fill(acknowledged);
+    await authorEditor.fill(acknowledged);
     await expect(author.getByRole("button", { name: "Review unsynced drafts" })).toBeVisible({ timeout: 12_000 });
     const lostReplyDraft = await reviewDrafts(author);
     await lostReplyDraft.getByRole("button", { name: "Restore draft" }).click();
@@ -133,9 +139,9 @@ test("two authors can recover unsent live edits without overwriting newer conten
     await lostReplyDraft.getByRole("button", { name: "Close", exact: true }).click();
 
     const reloadDraft = "How many sides does a pentagon have?";
-    await author.getByRole("button", { name: "Click to edit" }).click();
+    const reloadEditor = await editQuestion(author);
     await holdEdits(author);
-    await question(author).fill(reloadDraft);
+    await reloadEditor.fill(reloadDraft);
     await expect(unsynced(author)).toBeVisible();
     await author.reload();
     await expect(question(author)).toHaveText(acknowledged);
@@ -152,9 +158,9 @@ test("two authors can recover unsent live edits without overwriting newer conten
     await expect(question(host)).toHaveText(reloadDraft);
 
     const disconnectDraft = "How many sides does a hexagon have?";
-    await author.getByRole("button", { name: "Click to edit" }).click();
+    const disconnectEditor = await editQuestion(author);
     await holdEdits(author);
-    await question(author).fill(disconnectDraft);
+    await disconnectEditor.fill(disconnectDraft);
     await expect(unsynced(author)).toBeVisible();
     await network.cut();
     await expect(author.getByText("Reconnecting…", { exact: true })).toBeVisible();
@@ -162,8 +168,7 @@ test("two authors can recover unsent live edits without overwriting newer conten
     await expect(question(host)).toHaveText(reloadDraft);
 
     const newer = "How many sides does an octagon have?";
-    await host.getByRole("button", { name: "Click to edit" }).click();
-    await question(host).fill(newer);
+    await (await editQuestion(host)).fill(newer);
     await expect(unsynced(host)).toBeHidden();
     await host.getByRole("textbox", { name: "Set title", exact: true }).click();
     network.reconnect();
