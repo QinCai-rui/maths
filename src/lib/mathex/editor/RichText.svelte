@@ -3,6 +3,7 @@
   import { renderToString } from "katex";
   import "quill/dist/quill.core.css";
   import { toast } from "svelte-sonner";
+  import { escapeMathForHtml, parseStoredMath, storedMathMatches } from "../content";
   import MathInput from "./MathInput.svelte";
   import { pop } from "./motion.js";
   import {
@@ -73,23 +74,23 @@
   function prepare(source: string) {
     // Template contents are inert: resource handlers cannot run before Quill sanitizes them.
     const template = document.createElement("template");
-    template.innerHTML = source;
+    template.innerHTML = escapeMathForHtml(source);
     const walker = document.createTreeWalker(template.content, NodeFilter.SHOW_TEXT);
     const nodes: Text[] = [];
     while (walker.nextNode()) nodes.push(walker.currentNode as Text);
     for (const node of nodes) {
-      const matches = [...node.data.matchAll(/\$\$([\s\S]+?)\$\$/g)];
+      const matches = [...storedMathMatches(node.data)];
       if (!matches.length) continue;
       const fragment = document.createDocumentFragment();
       let offset = 0;
       for (const match of matches) {
         fragment.append(document.createTextNode(node.data.slice(offset, match.index)));
         const span = document.createElement("span");
-        const parsed = /^\[scale=(0\.5|0\.75|1|1\.25|1\.5|1\.75|2\.5)\]([\s\S]*)$/.exec(match[1]);
-        span.dataset.mathexEquation = parsed ? parsed[2] : match[1];
-        span.dataset.mathexScale = parsed?.[1] || "1";
+        const { latex, scale } = parseStoredMath(match[1]);
+        span.dataset.mathexEquation = latex;
+        span.dataset.mathexScale = String(scale);
         fragment.append(span);
-        offset = (match.index || 0) + match[0].length;
+        offset = match.index + match[0].length;
       }
       fragment.append(document.createTextNode(node.data.slice(offset)));
       node.replaceWith(fragment);
