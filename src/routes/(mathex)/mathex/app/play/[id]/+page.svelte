@@ -111,7 +111,7 @@
     kicked = true;
     gameState = "kicked";
     running = false;
-    skipConfirmOpen = false;
+    skipQuestionNumber = null;
     try {
       localStorage.removeItem(sessionKey);
     } catch {
@@ -198,7 +198,7 @@
   socket.on("gameFinish", () => {
     gameState = "finished";
     running = false;
-    skipConfirmOpen = false;
+    skipQuestionNumber = null;
     clearInterval(progressInterval);
     sketchOpen = false;
     calcOpen = false;
@@ -209,14 +209,14 @@
     clearTimeout(confettiTimer);
     confettiTimer = setTimeout(() => (confetti = false), 6000);
   });
-  let skipConfirmOpen = $state(false);
+  let skipQuestionNumber = $state<number | null>(null);
 
   socket.on(
     "newQuestion",
     (content, answerGroups, requireAllSolutionGroups, solutionOrderMatters, questionNumber, skippable) => {
       submittingAnswer = false;
       clearTimeout(answerTimer);
-      skipConfirmOpen = false;
+      skipQuestionNumber = null;
       answer = null;
       answers = answerGroups.map(() => null);
       answerFeedback = null;
@@ -357,12 +357,13 @@
   }
 
   function confirmSkip() {
-    skipConfirmOpen = true;
+    skipQuestionNumber = currentQuestion.number;
   }
 
   function executeSkip() {
-    skipConfirmOpen = false;
-    socket.emit("skip");
+    if (skipQuestionNumber === null) return;
+    socket.emit("skip", skipQuestionNumber);
+    skipQuestionNumber = null;
   }
 </script>
 
@@ -372,7 +373,7 @@
   </div>
 {/if}
 
-<AlertDialog.Root bind:open={skipConfirmOpen}>
+<AlertDialog.Root open={skipQuestionNumber !== null} onOpenChange={(open) => !open && (skipQuestionNumber = null)}>
   <AlertDialog.Content>
     <AlertDialog.Header>
       <AlertDialog.Title>Skip this question?</AlertDialog.Title>
