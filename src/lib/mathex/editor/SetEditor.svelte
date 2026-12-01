@@ -9,7 +9,7 @@
   import { onMount, tick, untrack } from "svelte";
   import { toast } from "svelte-sonner";
   import { copyText } from "#lib/utils.js";
-  import { QuestionSet } from "#lib/mathex/schemas.js";
+  import { missingRoomSolutionError, QuestionSet } from "#lib/mathex/schemas.js";
   import { downloadSetJson, MATHEX_DRAFT_KEY } from "#lib/mathex/set-draft.js";
   import { pdfOptionIssues, questionIssues } from "#lib/mathex/set-issues.js";
   import type {
@@ -101,6 +101,13 @@
     { value: 43_200_000, label: "12 hours" },
     { value: 86_400_000, label: "24 hours" }
   ] as const;
+  const shareTabs = [
+    { id: "live", icon: Radio },
+    { id: "copy", icon: Send, label: "Send a copy" },
+    { id: "agent", icon: Bot, label: "Agent access" }
+  ] as const;
+  type ShareTab = (typeof shareTabs)[number]["id"];
+  const shareId = $props.id();
 
   let { sessionToken }: Props = $props();
 
@@ -180,7 +187,7 @@
   let root = $state<HTMLElement | null>(null);
   let contentsOpen = $state(false);
   let shareOpen = $state(false);
-  let shareTab = $state<"live" | "copy" | "agent">("live");
+  let shareTab = $state<ShareTab>("live");
   // ── Agent tokens ──────────────────────────────────────────────────────────
   const agentExpiries = [
     { label: "15 min", value: 15 * 60_000 },
@@ -209,8 +216,7 @@
       if (result.ok) agentTokens = result.tokens;
     });
   }
-  function openAgentTab() {
-    shareTab = "agent";
+  function prepareAgentTab() {
     agentSecret = "";
     agentLabel ||= `${displayName || "My"}'s agent`.slice(0, 32);
     if (!isHost) agentLevel = "editor";
@@ -276,6 +282,8 @@
   let shareExpiryMs = $state<(typeof shareExpiries)[number]["value"]>(86_400_000);
   let shareUrl = $state("");
   let shareExpiresAt = $state<number | null>(null);
+  let shareCopyOptions = $state<HTMLDivElement | null>(null);
+  let shareLinkInput = $state<HTMLInputElement | null>(null);
   let sharing = $state(false);
   let checksOpen = $state(false);
   let unloadedCount = $state(0);
@@ -1435,6 +1443,21 @@
     shareOpen = true;
   }
 
+  function selectShareTab(tab: ShareTab, focus = false) {
+    shareTab = tab;
+    if (tab === "copy") shareUrl = "";
+    if (tab === "agent") prepareAgentTab();
+    if (focus) document.getElementById(`${shareId}-tab-${tab}`)?.focus();
+  }
+
+  function handleShareTabKeys(event: KeyboardEvent, index: number) {
+    const delta = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+    if (!delta) return;
+    event.preventDefault();
+    const next = shareTabs[(index + delta + shareTabs.length) % shareTabs.length];
+    selectShareTab(next.id, true);
+  }
+
   function createSession() {
     const name = goLiveName.trim();
     if (name.length < 1 || name.length > 20) return toast.error("Enter a name between 1 and 20 characters");
@@ -1462,10 +1485,15 @@
   }
 
   async function createShareLink() {
-    const set = await validatedSet("share");
-    if (!set) return;
-    if (set.questions.length === 0) return toast.error("Add at least one question before sharing");
+    // Keep the pending button focusable so focus can move from the form to the result.
+    if (sharing) return;
     sharing = true;
+    const set = await validatedSet("share");
+    if (!set || set.questions.length === 0) {
+      sharing = false;
+      if (set) toast.error("Add at least one question before sharing");
+      return;
+    }
     const shareSocket: Socket<SetShareServerToClientEvents, SetShareClientToServerEvents> = io("/set-share");
     shareSocket.once("connect_error", () => {
       shareSocket.disconnect();
@@ -1473,12 +1501,17 @@
       toast.error("Could not connect. Reload the page before trying again.");
     });
     shareSocket.once("connect", () =>
-      shareSocket.emit("createShare", { set, expiresInMs: shareExpiryMs }, (result) => {
+      shareSocket.emit("createShare", { set, expiresInMs: shareExpiryMs }, async (result) => {
         shareSocket.disconnect();
         sharing = false;
         if (!result.ok) return toast.error(result.error);
+        const restoreFocus = shareCopyOptions?.contains(document.activeElement);
         shareExpiresAt = result.expiresAt;
         shareUrl = `${window.location.origin}/mathex/app/create/editor/share/${result.token}`;
+        if (restoreFocus) {
+          await tick();
+          if (shareOpen && shareTab === "copy") shareLinkInput?.focus();
+        }
       })
     );
   }
@@ -1601,6 +1634,11 @@
   async function useInRoom() {
     const set = await validatedSet("use it in a room");
     if (!set) return;
+    const error = missingRoomSolutionError(set.questions);
+    if (error) {
+      toast.error(error, { action: { label: "Open checks", onClick: () => openChecks() } });
+      return;
+    }
     localStorage.setItem(ROOM_SET_KEY, JSON.stringify(set));
     const opened = window.open("/mathex/app/create", "_blank");
     if (opened) opened.opener = null;
@@ -2473,40 +2511,43 @@
 
 <!-- Share -->
 <Modal bind:open={shareOpen} portal={root} title={sessionToken ? "Invite co-authors" : "Share this set"} wide>
-  <div class="mx-tabs" role="tablist">
-    <button
-      type="button"
-      role="tab"
-      aria-selected={shareTab === "live"}
-      class:on={shareTab === "live"}
-      onclick={() => (shareTab = "live")}
-    >
-      <Radio class="size-4" />
-      {sessionToken ? "Live link" : "Write together"}
-    </button>
-    <button
-      type="button"
-      role="tab"
-      aria-selected={shareTab === "copy"}
-      class:on={shareTab === "copy"}
-      onclick={() => ((shareTab = "copy"), (shareUrl = ""))}
-    >
-      <Send class="size-4" /> Send a copy
-    </button>
-    <button
-      type="button"
-      role="tab"
-      aria-selected={shareTab === "agent"}
-      class:on={shareTab === "agent"}
-      onclick={openAgentTab}
-    >
-      <Bot class="size-4" /> Agent access
-    </button>
+  <div class="mx-tabs" role="tablist" aria-label="Sharing options">
+    {#each shareTabs as tab, index (tab.id)}
+      <button
+        type="button"
+        role="tab"
+        id={`${shareId}-tab-${tab.id}`}
+        aria-controls={`${shareId}-panel-${tab.id}`}
+        aria-selected={shareTab === tab.id}
+        tabindex={shareTab === tab.id ? 0 : -1}
+        class:on={shareTab === tab.id}
+        onclick={() => selectShareTab(tab.id)}
+        onkeydown={(event) => handleShareTabKeys(event, index)}
+      >
+        <tab.icon class="size-4" />
+        {tab.id === "live" ? (sessionToken ? "Live link" : "Write together") : tab.label}
+      </button>
+    {/each}
   </div>
-  {#if shareTab === "agent"}
+  {#each shareTabs as { id } (id)}
+    <div
+      role="tabpanel"
+      id={`${shareId}-panel-${id}`}
+      aria-labelledby={`${shareId}-tab-${id}`}
+      hidden={shareTab !== id}
+    >
+      {#if shareTab === id}
+        {@render sharePanel(id)}
+      {/if}
+    </div>
+  {/each}
+</Modal>
+
+{#snippet sharePanel(tab: ShareTab)}
+  {#if tab === "agent"}
     {#if !sessionToken}
       <p class="mx-modal-text">Go live to give an agent access. Agents can only work on live sets.</p>
-      <button type="button" class="mx-btn primary wide" onclick={() => (shareTab = "live")}
+      <button type="button" class="mx-btn primary wide" onclick={() => selectShareTab("live", true)}
         ><Radio class="size-4" /> Go live</button
       >
     {:else if agentSecret}
@@ -2538,31 +2579,40 @@
         </label>
         {#if isHost}
           <div class="mx-expiry mx-agent-level" role="radiogroup" aria-label="Permissions">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={agentLevel === "editor"}
-              class:on={agentLevel === "editor"}
-              onclick={() => (agentLevel = "editor")}>Edit questions</button
-            >
-            <button
-              type="button"
-              role="radio"
-              aria-checked={agentLevel === "host"}
-              class:on={agentLevel === "host"}
-              onclick={() => (agentLevel = "host")}>Full host access</button
-            >
+            <label>
+              <input
+                class="sr-only"
+                type="radio"
+                name={`${shareId}-agent-level`}
+                value="editor"
+                bind:group={agentLevel}
+              />
+              <span>Edit questions</span>
+            </label>
+            <label>
+              <input
+                class="sr-only"
+                type="radio"
+                name={`${shareId}-agent-level`}
+                value="host"
+                bind:group={agentLevel}
+              />
+              <span>Full host access</span>
+            </label>
           </div>
         {/if}
         <div class="mx-expiry" role="radiogroup" aria-label="Token expires after">
           {#each agentExpiries as option}
-            <button
-              type="button"
-              role="radio"
-              aria-checked={agentExpiryMs === option.value}
-              class:on={agentExpiryMs === option.value}
-              onclick={() => (agentExpiryMs = option.value)}>{option.label}</button
-            >
+            <label>
+              <input
+                class="sr-only"
+                type="radio"
+                name={`${shareId}-agent-expiry`}
+                value={option.value}
+                bind:group={agentExpiryMs}
+              />
+              <span>{option.label}</span>
+            </label>
           {/each}
         </div>
         <button type="submit" class="mx-btn primary wide" disabled={agentBusy || !agentLabel.trim()}>
@@ -2589,7 +2639,7 @@
         </ul>
       {/if}
     {/if}
-  {:else if shareTab === "live"}
+  {:else if tab === "live"}
     {#if sessionToken}
       <p class="mx-modal-text">Anyone with this link can join. Only the host can add, move or delete questions.</p>
       <div class="mx-copy-row">
@@ -2670,31 +2720,47 @@
     <p class="mx-modal-text">A snapshot link. Whoever opens it gets their own copy; later edits are not included.</p>
     {#if shareUrl}
       <div class="mx-copy-row">
-        <input readonly value={shareUrl} aria-label="Copy link" onfocus={(event) => event.currentTarget.select()} />
+        <input
+          bind:this={shareLinkInput}
+          readonly
+          value={shareUrl}
+          aria-label="Copy link"
+          onfocus={(event) => event.currentTarget.select()}
+        />
         <button type="button" class="mx-btn primary" onclick={() => copy(shareUrl, "Link")}
           ><Copy class="size-4" /> Copy</button
         >
       </div>
       <p class="mx-modal-small">Expires {shareExpiresAt ? new Date(shareExpiresAt).toLocaleString() : "soon"}.</p>
     {:else}
-      <div class="mx-expiry" role="radiogroup" aria-label="Link expires after">
-        {#each shareExpiries as option}
-          <button
-            type="button"
-            role="radio"
-            aria-checked={shareExpiryMs === option.value}
-            class:on={shareExpiryMs === option.value}
-            onclick={() => (shareExpiryMs = option.value)}>{option.label}</button
-          >
-        {/each}
+      <div bind:this={shareCopyOptions}>
+        <div class="mx-expiry" role="radiogroup" aria-label="Link expires after">
+          {#each shareExpiries as option}
+            <label>
+              <input
+                class="sr-only"
+                type="radio"
+                name={`${shareId}-copy-expiry`}
+                value={option.value}
+                bind:group={shareExpiryMs}
+              />
+              <span>{option.label}</span>
+            </label>
+          {/each}
+        </div>
+        <button
+          type="button"
+          class="mx-btn primary wide mx-copy-create"
+          onclick={createShareLink}
+          aria-disabled={sharing}
+        >
+          <Link2 class="size-4" />
+          {sharing ? "Creating link…" : "Create copy link"}
+        </button>
       </div>
-      <button type="button" class="mx-btn primary wide" onclick={createShareLink} disabled={sharing}>
-        <Link2 class="size-4" />
-        {sharing ? "Creating link…" : "Create copy link"}
-      </button>
     {/if}
   {/if}
-</Modal>
+{/snippet}
 
 <!-- Checks -->
 <Modal
@@ -2715,7 +2781,9 @@
   {#if issueTotal === 0 && unloadedCount === 0}
     <p class="mx-modal-text">All {questions.length} questions have text and valid answers.</p>
   {:else if allIssues.length}
-    <p class="mx-modal-text">Red items block export. Amber items are warnings.</p>
+    <p class="mx-modal-text">
+      Red items block export. Amber items are warnings. Questions with no solutions also block online room creation.
+    </p>
     <div class="mx-check-list">
       {#each allIssues as entry (entry.id)}
         <button
@@ -3789,18 +3857,33 @@
     border-radius: 8px;
     background: var(--mx-subtle);
   }
-  .mx-expiry button {
-    height: 1.9rem;
+  .mx-expiry label {
+    position: relative;
+    cursor: pointer;
+  }
+  .mx-expiry label span {
+    display: grid;
+    min-height: 1.9rem;
+    height: 100%;
+    place-items: center;
     border-radius: 6px;
     color: var(--mx-muted);
     font-size: 0.8rem;
     font-weight: 500;
+    text-align: center;
   }
-  .mx-expiry button.on {
+  .mx-expiry input:checked + span {
     background: var(--mx-surface);
     color: var(--mx-text);
     font-weight: 600;
     box-shadow: var(--mx-shadow);
+  }
+  .mx-expiry input:focus-visible + span {
+    outline: 2px solid var(--mx-accent);
+  }
+  .mx-copy-create[aria-disabled="true"] {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
   :global(.mx-field) {
     display: grid;
