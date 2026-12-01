@@ -3,6 +3,7 @@
   import Calculator from "#lib/mathex/Calculator.svelte";
   import RankBadge from "#lib/mathex/RankBadge.svelte";
   import SketchPad from "#lib/mathex/SketchPad.svelte";
+  import { ONLINE_STANDINGS_RULE, tiedScores } from "#lib/mathex/room-state.js";
   import { DEFAULT_ROOM_SETTINGS, type ChatMessage } from "#lib/mathex/schemas.js";
   import {
     Calculator as CalculatorIcon,
@@ -255,6 +256,7 @@
 
   let leaderboard: LeaderboardEntry[] = $state([]);
   socket.on("leaderboard", (data) => (leaderboard = data));
+  const tiedCorrectCounts = $derived(tiedScores(leaderboard));
   let settings = $state({ ...DEFAULT_ROOM_SETTINGS });
   let endsAt = $state<number | null>(null);
   let panel = $state<"standings" | "chat" | null>(null);
@@ -386,6 +388,12 @@
   </AlertDialog.Content>
 </AlertDialog.Root>
 
+{#snippet scoreReached(entry: LeaderboardEntry)}
+  {#if entry.scoreReachedMs != null && tiedCorrectCounts.has(entry.correctCount)}
+    <div class="text-xs text-muted-foreground">Time score reached: {(entry.scoreReachedMs / 1000).toFixed(3)}s</div>
+  {/if}
+{/snippet}
+
 {#snippet standingsRow(entry: LeaderboardEntry, self: boolean)}
   <div
     data-self={self ? "" : undefined}
@@ -393,7 +401,11 @@
   >
     <span class="w-6 shrink-0 font-semibold">{entry.rank}</span><span class="min-w-0 flex-1 truncate font-medium"
       >{entry.name}</span
-    ><span class="shrink-0 tabular-nums">{entry.correctCount}/{entry.totalQuestions}</span>
+    >
+    <div class="shrink-0 text-right tabular-nums">
+      <div>{entry.correctCount}/{entry.totalQuestions}</div>
+      {@render scoreReached(entry)}
+    </div>
   </div>
 {/snippet}
 
@@ -626,7 +638,7 @@
           {@const self = leaderboard.find((entry) => entry.playerId === publicPlayerId)}
           <aside class="mathex-panel mt-4 p-4" aria-label="Live standings">
             <h2 class="font-semibold">Live standings</h2>
-            <p class="mt-1 text-xs text-muted-foreground">Correct answers first, then elapsed time.</p>
+            <p class="mt-1 text-xs text-muted-foreground">{ONLINE_STANDINGS_RULE}</p>
             <div class="relative mt-3">
               {#if self && selfPinned}<div
                   class="absolute inset-x-0 z-10 {selfPinned === 'top' ? 'top-0' : 'bottom-0'}"
@@ -701,11 +713,12 @@
             <div class="mt-4 inline-flex items-center gap-2 rounded-lg bg-primary/10 px-4 py-2">
               <span class="text-lg font-bold text-primary">#{myEntry.rank}</span>
               <span class="text-sm text-muted-foreground">
-                &middot; {myEntry.totalMs !== null ? msToMinutesAndSeconds(myEntry.totalMs) : "DNF"} &middot;
+                &middot; {myEntry.totalMs !== null ? `Finish time: ${msToMinutesAndSeconds(myEntry.totalMs)}` : "DNF"} &middot;
                 {myEntry.correctCount}/{myEntry.totalQuestions} correct
               </span>
             </div>
           {/if}
+          <p class="mt-4 text-xs text-muted-foreground">{ONLINE_STANDINGS_RULE}</p>
           <div class="mt-4 flex flex-col gap-1.5 text-left">
             {#each leaderboard as entry (entry.playerId)}
               <div
@@ -717,10 +730,13 @@
                 <span class="truncate text-sm font-medium {entry.playerId === publicPlayerId ? 'text-primary' : ''}"
                   >{entry.name}</span
                 >
-                <span class="ml-auto shrink-0 text-xs text-muted-foreground">
-                  {entry.totalMs !== null ? msToMinutesAndSeconds(entry.totalMs) : "Not started"} &middot; {entry.correctCount}/{entry.totalQuestions}
-                  correct
-                </span>
+                <div class="ml-auto shrink-0 text-right text-xs text-muted-foreground">
+                  <div>{entry.correctCount}/{entry.totalQuestions} correct</div>
+                  <div>
+                    {entry.totalMs !== null ? `Finish time: ${msToMinutesAndSeconds(entry.totalMs)}` : "Not started"}
+                  </div>
+                  {@render scoreReached(entry)}
+                </div>
               </div>
             {/each}
           </div>
