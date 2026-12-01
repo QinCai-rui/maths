@@ -33,6 +33,15 @@ export class RoomStore {
         for (const player of players.values()) {
           player.isRunning = false;
           player.runningUntil = null;
+          // Skips were already accepted and counted. Restore their delivery deadline.
+          if (
+            stored.state !== "started" ||
+            player.finishingTime !== null ||
+            player.currentQuestion >= stored.questions.length ||
+            !Number.isFinite(player.skipRunningUntil)
+          ) {
+            player.skipRunningUntil = null;
+          }
           restorePlayerCounts(player, stored);
         }
         const room: Room = {
@@ -56,6 +65,7 @@ export class RoomStore {
             if (player.startingTime !== null) player.finishingTime ??= now;
             player.isRunning = false;
             player.runningUntil = null;
+            player.skipRunningUntil = null;
           }
           this.save(room);
         }

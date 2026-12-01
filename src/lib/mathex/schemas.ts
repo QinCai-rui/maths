@@ -21,7 +21,7 @@ export interface RoomServerToClientEvents {
   chatMessage: (message: ChatMessage) => void;
   chatDeleted: (id: string) => void;
   chatMuted: (muted: boolean) => void;
-  running: (durationMs: number) => void;
+  running: (durationMs: number, skippedQuestion?: number) => void;
   answerResult: (correct: boolean) => void;
   stopRunning: () => void;
   newQuestion: (
@@ -58,6 +58,8 @@ export interface RoomSocketData {
   finishingTime: number | null;
   isRunning: boolean;
   runningUntil: number | null;
+  /** When the runner can bring the next question after skipping currentQuestion. */
+  skipRunningUntil: number | null;
   awaySince: number | null;
   visibilityFlags: number;
   skips: number;

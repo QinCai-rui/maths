@@ -24,6 +24,7 @@
     QuestionLock
   } from "#lib/mathex/collaborative-set.schemas.js";
   import type { SetShareClientToServerEvents, SetShareServerToClientEvents } from "#lib/mathex/set-share.schemas.js";
+  import { escapeMathForHtml, parseStoredMath, storedMathMatches, stripTags } from "#lib/mathex/content.js";
   import QuestionSheet from "./QuestionSheet.svelte";
   import RichText from "./RichText.svelte";
   import ProofSlip from "./ProofSlip.svelte";
@@ -1623,21 +1624,18 @@
 
   /** One-line preview of a question with its maths typeset, for the contents list. */
   function previewHtml(contents: string) {
-    const flattened = contents
+    const flattened = escapeMathForHtml(contents)
       .replace(/<\/(p|div|li|h[1-6]|blockquote)>/gi, " ")
       .replace(/<br\s*\/?>/gi, " ")
       .replace(/<img\b[^>]*>/gi, " [image] ");
-    const text = (new DOMParser().parseFromString(flattened, "text/html").body.textContent || "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 240);
+    const text = stripTags(flattened).replace(/\s+/g, " ").trim().slice(0, 240);
     if (!text) return "";
     let html = "";
     let offset = 0;
-    for (const match of text.matchAll(/\$\$(?:\[scale=[\d.]+\])?([\s\S]+?)\$\$/g)) {
+    for (const match of storedMathMatches(text)) {
       html += escapeHtml(text.slice(offset, match.index));
-      html += renderToString(match[1], { throwOnError: false, output: "mathml" });
-      offset = (match.index || 0) + match[0].length;
+      html += renderToString(parseStoredMath(match[1]).latex, { throwOnError: false, output: "mathml" });
+      offset = match.index + match[0].length;
     }
     return html + escapeHtml(text.slice(offset));
   }
