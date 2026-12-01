@@ -268,9 +268,7 @@ export function registerPhysicalCompetitionServer(io: AnyServer): void {
         if (competition.state !== "running" && competition.state !== "paused") {
           return reject(ack, "Competition has not started or is already finished");
         }
-        competition.elapsedBeforeRunMs = elapsedMs(competition);
-        competition.runningSince = null;
-        competition.state = "finished";
+        finishCompetition(competition);
         commit();
         accept(ack);
       });
@@ -357,6 +355,7 @@ export function registerPhysicalCompetitionServer(io: AnyServer): void {
         }
         competition.teams.delete(teamId.data);
         competition.actions = competition.actions.filter((action) => action.teamId !== teamId.data);
+        maybeAutoFinish(competition);
         commit();
         accept(ack);
       });
@@ -384,8 +383,10 @@ export function registerPhysicalCompetitionServer(io: AnyServer): void {
             return [id, { id, name: team.name, group: team.group }];
           })
         );
+        const removedTeam = [...competition.teams.keys()].some((teamId) => !nextTeams.has(teamId));
         competition.teams = nextTeams;
         competition.actions = competition.actions.filter((action) => nextTeams.has(action.teamId));
+        if (removedTeam) maybeAutoFinish(competition);
         commit();
         accept(ack);
       });
@@ -417,16 +418,7 @@ export function registerPhysicalCompetitionServer(io: AnyServer): void {
           elapsedMs: elapsedMs(competition),
           timestamp: Date.now()
         });
-        if (
-          competition.autoFinishWhenComplete &&
-          [...competition.teams.keys()].every(
-            (teamId) => buildTeamSnapshot(competition, teamId).currentQuestion > competition.questionCount
-          )
-        ) {
-          competition.elapsedBeforeRunMs = elapsedMs(competition);
-          competition.runningSince = null;
-          competition.state = "finished";
-        }
+        maybeAutoFinish(competition);
         commit();
         accept(ack);
       });
@@ -457,6 +449,29 @@ function elapsedMs(competition: PhysicalCompetition, now = Date.now()): number {
     return competition.elapsedBeforeRunMs + Math.max(0, now - competition.runningSince);
   }
   return competition.elapsedBeforeRunMs;
+}
+
+function finishCompetition(competition: PhysicalCompetition): void {
+  competition.elapsedBeforeRunMs = elapsedMs(competition);
+  competition.runningSince = null;
+  competition.state = "finished";
+}
+
+function maybeAutoFinish(competition: PhysicalCompetition): void {
+  if (
+    !competition.autoFinishWhenComplete ||
+    (competition.state !== "running" && competition.state !== "paused") ||
+    competition.teams.size === 0
+  ) {
+    return;
+  }
+  if (
+    [...competition.teams.keys()].every(
+      (teamId) => buildTeamSnapshot(competition, teamId).currentQuestion > competition.questionCount
+    )
+  ) {
+    finishCompetition(competition);
+  }
 }
 
 export function buildSnapshot(competition: PhysicalCompetition): PhysicalScoreboardSnapshot {

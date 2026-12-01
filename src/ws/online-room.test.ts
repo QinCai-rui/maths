@@ -6,6 +6,14 @@ import { join as joinPath } from "node:path";
 import { Database } from "bun:sqlite";
 import { io, type Socket } from "socket.io-client";
 import { createWSServer } from "./index.server";
+import {
+  physicalRosterKey,
+  type PhysicalCreateResult,
+  type PhysicalMarkerActionType,
+  type PhysicalOperationResult,
+  type PhysicalScoreboardSnapshot,
+  type PhysicalTeamSnapshot
+} from "../lib/mathex/physical.schemas";
 import { DEFAULT_ROOM_SETTINGS, type RoomSettings } from "../lib/mathex/schemas";
 import { RoomStore } from "../lib/mathex/rooms.server";
 
@@ -125,6 +133,58 @@ function failedMarker(code: string, pin = "0000"): Promise<Error> {
     marker.on("connect", () => reject(new Error("A wrong PIN connected")));
     marker.connect();
   });
+}
+
+async function connectPhysical(role: "host" | "marker" | "scoreboard", code: string, auth = {}) {
+  const socket = io(`${base}/physical-${role}-${code}`, {
+    autoConnect: false,
+    forceNew: true,
+    transports: ["websocket"],
+    auth
+  });
+  sockets.push(socket);
+  const ready = event<PhysicalScoreboardSnapshot>(socket, "snapshot");
+  socket.connect();
+  return { socket, snapshot: await ready };
+}
+
+async function createPhysicalRound(autoFinishWhenComplete: boolean) {
+  const pin = "1234";
+  const creator = await connect("/physical");
+  const created = await call<PhysicalCreateResult>(creator, "createCompetition", {
+    name: "Withdrawal test",
+    markerPin: pin,
+    questionCount: 1,
+    autoFinishWhenComplete,
+    teams: [{ name: "Atlas" }, { name: "Birch" }]
+  });
+  if (!created.ok) throw new Error(created.error);
+  const { code, hostToken } = created;
+  const [host, marker, scoreboard] = await Promise.all([
+    connectPhysical("host", code, { token: hostToken }),
+    connectPhysical("marker", code, { code, pin }),
+    connectPhysical("scoreboard", code)
+  ]);
+
+  async function change(socket: Socket, name: string, ...args: unknown[]) {
+    const snapshots = Promise.all(
+      [host, marker, scoreboard].map(({ socket }) => event<PhysicalScoreboardSnapshot>(socket, "snapshot"))
+    );
+    const [result, [hostState, markerState, boardState]] = await Promise.all([
+      call<PhysicalOperationResult>(socket, name, ...args),
+      snapshots
+    ]);
+    expect(result).toEqual({ ok: true });
+    expect(hostState).toEqual(boardState);
+    expect(markerState).toEqual(boardState);
+    return boardState;
+  }
+
+  return { code, host: host.socket, marker: marker.socket, initial: host.snapshot, change };
+}
+
+function markInput(team: PhysicalTeamSnapshot, action: PhysicalMarkerActionType) {
+  return { teamId: team.id, action, expectedQuestion: team.currentQuestion, expectedLastActionId: team.lastActionId };
 }
 
 beforeAll(async () => {
@@ -543,5 +603,96 @@ describe("online rooms through real sockets", () => {
     restored.dispose();
     restored.flush();
     restored.io.close();
+  });
+});
+
+describe("physical auto-finish through real sockets", () => {
+  test.each([
+    ["running", "updateTeams"],
+    ["paused", "updateTeams"],
+    ["running", "removeTeam"]
+  ] as const)("last unfinished team withdrawn while %s via %s", async (state, operation) => {
+    const { code, host, marker, initial, change } = await createPhysicalRound(true);
+    const [atlas, birch] = initial.teams;
+    await change(host, "start");
+    const marked = await change(marker, "mark", markInput(atlas, "correct"));
+    expect(marked.state).toBe("running");
+    const [completed] = marked.teams;
+    expect(completed).toMatchObject({ id: atlas.id, correct: 1, currentQuestion: 2, rank: 1 });
+
+    const roster = { expectedRoster: physicalRosterKey(initial.teams), teams: [atlas] };
+    let paused: PhysicalScoreboardSnapshot | undefined;
+    if (state === "paused") {
+      await change(marker, "mark", markInput(birch, "wrong"));
+      paused = await change(host, "pause");
+      expect(
+        await call<PhysicalOperationResult>(host, "updateTeams", { ...roster, confirmedRemovals: [] })
+      ).toMatchObject({ ok: false, error: expect.stringContaining("has marks") });
+    }
+
+    const confirmedRemovals = paused ? [birch.id] : [];
+    const input = operation === "updateTeams" ? { ...roster, confirmedRemovals } : birch.id;
+    const finished = await change(host, operation, input);
+    expect(finished.state).toBe("finished");
+    expect(finished.teams).toEqual([completed]);
+    expect(finished.elapsedMs).toBeGreaterThanOrEqual(marked.elapsedMs);
+    if (paused) expect(finished.elapsedMs).toBe(paused.elapsedMs);
+    expect(
+      await call<PhysicalOperationResult>(marker, "undo", { teamId: atlas.id, actionId: completed.lastActionId })
+    ).toEqual({ ok: false, error: "Competition is not active" });
+    expect(await call<PhysicalOperationResult>(marker, "mark", markInput(atlas, "correct"))).toEqual({
+      ok: false,
+      error: "Competition is not running"
+    });
+
+    await Bun.sleep(10);
+    const { snapshot: reloaded } = await connectPhysical("scoreboard", code);
+    expect(reloaded).toMatchObject({ state: "finished", elapsedMs: finished.elapsedMs, teams: [completed] });
+    expect(reloaded.serverNow).toBeGreaterThan(finished.serverNow);
+  });
+
+  test("with auto-finish disabled, the host still finishes the round manually", async () => {
+    const { host, marker, initial, change } = await createPhysicalRound(false);
+    const [atlas] = initial.teams;
+    await change(host, "start");
+    await change(marker, "mark", markInput(atlas, "correct"));
+    const saved = await change(host, "updateTeams", {
+      expectedRoster: physicalRosterKey(initial.teams),
+      teams: [atlas],
+      confirmedRemovals: []
+    });
+    expect(saved).toMatchObject({ state: "running", teams: [{ id: atlas.id, currentQuestion: 2, correct: 1 }] });
+    expect((await change(host, "finish")).state).toBe("finished");
+  });
+
+  test("an unfinished team keeps the round open until its final mark", async () => {
+    const { host, marker, initial, change } = await createPhysicalRound(true);
+    const [atlas, birch] = initial.teams;
+    const lobby = await change(host, "updateTeams", {
+      expectedRoster: physicalRosterKey(initial.teams),
+      teams: [atlas, birch, { id: "new-team", name: "Cedar", group: "Year 9" }],
+      confirmedRemovals: []
+    });
+    expect(lobby.state).toBe("lobby");
+    const cedar = lobby.teams.find((team) => team.name === "Cedar")!;
+    await change(host, "start");
+    await change(marker, "mark", markInput(atlas, "correct"));
+    const saved = await change(host, "removeTeam", birch.id);
+    expect(saved).toMatchObject({ state: "running", teams: [{ id: atlas.id }, { id: cedar.id, currentQuestion: 1 }] });
+    expect(
+      await call<PhysicalOperationResult>(host, "updateTeams", {
+        expectedRoster: physicalRosterKey(saved.teams),
+        teams: [],
+        confirmedRemovals: [atlas.id, cedar.id]
+      })
+    ).toMatchObject({ ok: false });
+    const finished = await change(marker, "mark", markInput(cedar, "skip"));
+    expect(finished).toMatchObject({
+      state: "finished",
+      teams: [
+        { id: atlas.id, correct: 1, rank: 1 },
+        { id: cedar.id, group: "Year 9", skipped: 1, rank: 1 }
+      ]
+    });
   });
 });
