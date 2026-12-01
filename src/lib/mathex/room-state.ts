@@ -3,6 +3,7 @@ import {
   type Room,
   type RoomSettings,
   type RoomSocketData,
+  type LogEntry,
   type LeaderboardEntry
 } from "./schemas";
 
@@ -41,6 +42,21 @@ export function restorePlayerCounts(player: RoomSocketData, room: Pick<Room, "lo
   player.correctReachedAtMs ??= correctLogs.length > 0 ? Math.max(...correctLogs.map((log) => log.timestamp)) : null;
   player.questionsCompleted ??= Math.min(room.questions.length, player.correctCount + player.skips);
   player.chatMuted ??= false;
+}
+
+export function closeAwayInterval(player: RoomSocketData, timestamp: number, reason: "returned" | "finished") {
+  const awaySince = player.awaySince;
+  if (awaySince == null) return null;
+  player.awaySince = null;
+  const secondsAway = Math.ceil(Math.max(0, timestamp - awaySince) / 1000);
+  return {
+    timestamp,
+    playerName: player.name || "Unknown",
+    playerId: player.playerId!,
+    type: "visibility",
+    questionNumber: player.currentQuestion,
+    detail: `${reason} after ${secondsAway}s away`
+  } satisfies LogEntry;
 }
 
 export function elapsedOf(player: RoomSocketData, now = Date.now()): number {

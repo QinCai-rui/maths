@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { createServer, type Server } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +6,8 @@ import { join as joinPath } from "node:path";
 import { Database } from "bun:sqlite";
 import { io, type Socket } from "socket.io-client";
 import { createWSServer } from "./index.server";
-import { DEFAULT_ROOM_SETTINGS, type ChatMessage, type RoomSettings } from "../lib/mathex/schemas";
+import { DEFAULT_ROOM_SETTINGS, type ChatMessage, type LogEntry, type RoomSettings } from "../lib/mathex/schemas";
+import { buildLeaderboard } from "../lib/mathex/room-state";
 import { RoomStore } from "../lib/mathex/rooms.server";
 
 const question = {
@@ -64,11 +65,12 @@ async function connect(namespace: string, query = {}) {
 async function createRoom(
   settings: Partial<RoomSettings> = {},
   questions = [question, question, question],
-  runningTimeMs = 1000
+  runningTimeMs = 1000,
+  visibilityTracking = false
 ) {
   const creator = await connect("/rooms");
   const destination = event<string>(creator, "goto");
-  creator.emit("newRoom", "Test room", questions, runningTimeMs, false, {
+  creator.emit("newRoom", "Test room", questions, runningTimeMs, visibilityTracking, {
     ...DEFAULT_ROOM_SETTINGS,
     ...settings
   });
@@ -409,6 +411,88 @@ describe("online rooms through real sockets", () => {
       correctCount: 0
     });
   });
+  test.each(["answer", "skip"] as const)("fair play tracking stops after a final %s", async (action) => {
+    const { host, id } = await createRoom({}, [question], 1000, true);
+    const alice = await join(id);
+    const bob = await join(id, "Bob", "bob");
+    const bobStarted = event(bob, "gameStart");
+    await start(host, alice);
+    await bobStarted;
+
+    const aliceLeft = event<LogEntry>(host, "log");
+    alice.emit("visibilityChange", true);
+    const departure = await aliceLeft;
+    expect(departure).toMatchObject({ playerId: "alice", type: "visibility", detail: "left the game tab" });
+
+    const aliceFinished = event(alice, "gameFinish");
+    if (action === "answer") alice.emit("answer", 4);
+    else alice.emit("skip", 1);
+    await aliceFinished;
+
+    // The rejoin response confirms the server has processed Alice's earlier packets on this socket.
+    const aliceRejoined = event(alice, "gameFinish");
+    alice.emit("visibilityChange", false);
+    alice.emit("visibilityChange", true);
+    alice.emit("visibilityChange", false);
+    alice.emit("join", "Alice", "alice");
+    await aliceRejoined;
+
+    const live = new RoomStore(databasePath).loadRooms().get(id)!;
+    const aliceState = live.players.get("alice")!;
+    const aliceVisibility = live.logs.filter((log) => log.playerId === "alice" && log.type === "visibility");
+    const secondsAway = Math.ceil((aliceState.finishingTime! - departure.timestamp) / 1000);
+    expect(live.state).toBe("started");
+    expect(aliceState).toMatchObject({ visibilityFlags: 1, awaySince: null });
+    expect(aliceVisibility).toEqual([
+      departure,
+      expect.objectContaining({ timestamp: aliceState.finishingTime, detail: `finished after ${secondsAway}s away` })
+    ]);
+
+    const bobLeft = event<LogEntry>(host, "log");
+    bob.emit("visibilityChange", true);
+    expect(await bobLeft).toMatchObject({ playerId: "bob", detail: "left the game tab" });
+    const bobReturned = event<LogEntry>(host, "log");
+    bob.emit("visibilityChange", false);
+    expect(await bobReturned).toMatchObject({ playerId: "bob", detail: expect.stringMatching(/^returned after /) });
+
+    const bobLeftAgain = event<LogEntry>(host, "log");
+    bob.emit("visibilityChange", true);
+    const bobDeparture = await bobLeftAgain;
+    const bobAwayClosed = event<LogEntry>(host, "log");
+    const bobFinished = event(bob, "gameFinish");
+    host.emit("finish");
+    await bobFinished;
+    const roomClosure = await bobAwayClosed;
+
+    const bobRejoined = event(bob, "gameFinish");
+    bob.emit("visibilityChange", false);
+    bob.emit("visibilityChange", true);
+    bob.emit("join", "Bob", "bob");
+    await bobRejoined;
+
+    const finished = new RoomStore(databasePath).loadRooms().get(id)!;
+    const bobState = finished.players.get("bob")!;
+    expect(finished.state).toBe("finished");
+    expect(finished.players.get("alice")?.finishingTime).toBe(aliceState.finishingTime);
+    expect(bobState).toMatchObject({ visibilityFlags: 2, awaySince: null });
+    expect(finished.logs.filter((log) => log.type === "visibility")).toHaveLength(6);
+    expect(finished.logs.at(-1)).toEqual(roomClosure);
+    expect(roomClosure).toMatchObject({
+      playerId: "bob",
+      timestamp: bobState.finishingTime,
+      detail: `finished after ${Math.ceil((bobState.finishingTime! - bobDeparture.timestamp) / 1000)}s away`
+    });
+    expect(buildLeaderboard(finished)).toMatchObject([
+      {
+        rank: 1,
+        name: "Alice",
+        correctCount: action === "answer" ? 1 : 0,
+        skips: action === "skip" ? 1 : 0,
+        visibilityFlags: 1
+      },
+      { rank: 2, name: "Bob", correctCount: 0, visibilityFlags: 2 }
+    ]);
+  });
   test("stopping a round invalidates pending answers without awarding points", async () => {
     const { host, id } = await createRoom();
     const alice = await join(id);
@@ -701,24 +785,36 @@ describe("online rooms through real sockets", () => {
     expect(await destination).toContain("/mathex/app/live/host?id=");
   }, 10000);
 
-  test("stored deadlines survive reload and expired games finish on startup", async () => {
-    const { host, id } = await createRoom({ gameTimerMs: 30000 });
+  test("an overdue room closes saved away time at the deadline", async () => {
+    const { host, id } = await createRoom({ gameTimerMs: 30000 }, [question], 1000, true);
     const alice = await join(id);
     await start(host, alice);
+    const aliceLeft = event<LogEntry>(host, "log");
+    alice.emit("visibilityChange", true);
+    const departure = await aliceLeft;
     const deadline = new RoomStore(databasePath).loadRooms().get(id)!.endsAt;
     expect(deadline).toBeGreaterThan(Date.now());
     const db = new Database(databasePath);
     const row = db.query<{ data: string }, [string]>("SELECT data FROM mathex_rooms WHERE id = ?").get(id)!;
     const stored = JSON.parse(row.data);
-    stored.endsAt = Date.now() - 1;
+    const cutoff = departure.timestamp + 1500;
+    stored.endsAt = cutoff;
     db.query("UPDATE mathex_rooms SET data = ? WHERE id = ?").run(JSON.stringify(stored), id);
     db.close();
     const secondServer = createServer();
+    const clock = spyOn(Date, "now").mockReturnValue(cutoff + 30000);
     const restored = createWSServer(secondServer);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(new RoomStore(databasePath).loadRooms().get(id)!.state).toBe("finished");
+    clock.mockRestore();
+    const finished = new RoomStore(databasePath).loadRooms().get(id)!;
     restored.dispose();
     restored.flush();
     restored.io.close();
+    const finishedPlayer = finished.players.get("alice")!;
+    expect(finished.state).toBe("finished");
+    expect(finishedPlayer).toMatchObject({ visibilityFlags: 1, awaySince: null, finishingTime: cutoff });
+    expect(finished.logs.filter((log) => log.type === "visibility")).toEqual([
+      departure,
+      expect.objectContaining({ playerId: "alice", timestamp: cutoff, detail: "finished after 2s away" })
+    ]);
   });
 });
