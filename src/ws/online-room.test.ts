@@ -37,6 +37,11 @@ const legacyQuestion = {
   requireAllSolutionGroups: true,
   skippable: false
 };
+const partlyBlankQuestion = {
+  ...legacyQuestion,
+  contents: "A question with a blank required part",
+  solutions: [...question.solutions, { type: "text" as const, value: "   ", group: 1 }]
+};
 const sockets: Socket[] = [];
 let server: Server;
 let realtime: ReturnType<typeof createWSServer>;
@@ -241,7 +246,7 @@ beforeAll(async () => {
   new RoomStore(databasePath).save({
     id: legacyRoomId,
     name: "Legacy room",
-    questions: [legacyQuestion, question],
+    questions: [legacyQuestion, partlyBlankQuestion, question],
     runToken: "legacy-test-token",
     state: "started",
     runningTimeMs: 1000,
@@ -276,7 +281,27 @@ describe("online rooms through real sockets", () => {
     expect(await destination).toContain("/mathex/app/manage?id=");
   });
 
-  test("a restored question with no solutions can be skipped without a point", async () => {
+  test("rejects blank answer keys but allows valid alternatives in each required part", async () => {
+    const creator = await connect("/rooms");
+    for (const invalidQuestion of [
+      { ...question, solutions: [{ type: "expression", value: "   ", group: 0 }] },
+      partlyBlankQuestion
+    ]) {
+      const rejected = event<string>(creator, "error");
+      creator.emit("newRoom", "Incomplete set", [question, invalidQuestion], 1000, false);
+      expect(await rejected).toContain("Question 2 needs a nonblank answer");
+    }
+
+    const destination = event<string>(creator, "goto");
+    const completeQuestion = {
+      ...partlyBlankQuestion,
+      solutions: [...partlyBlankQuestion.solutions, { type: "text", value: "four", group: 1 }]
+    };
+    creator.emit("newRoom", "Complete set", [completeQuestion], 1000, false);
+    expect(await destination).toContain("/mathex/app/manage?id=");
+  });
+
+  test("restored questions with missing or blank required answers can be skipped without points", async () => {
     const player = await connect(`/room-${legacyRoomId}`);
     const firstQuestion = event<string>(player, "newQuestion");
     player.emit("join", "Legacy player", "legacy-player");
@@ -290,12 +315,15 @@ describe("online rooms through real sockets", () => {
 
     const nextQuestion = event(player, "newQuestion");
     player.emit("skip", 1);
-    expect(await nextQuestion).toBe(question.contents);
+    expect(await nextQuestion).toBe(partlyBlankQuestion.contents);
+    const playableQuestion = event(player, "newQuestion");
+    player.emit("skip", 2);
+    expect(await playableQuestion).toBe(question.contents);
     expect(new RoomStore(databasePath).loadRooms().get(legacyRoomId)!.players.get("legacy-player")).toMatchObject({
-      currentQuestion: 2,
-      questionsCompleted: 1,
+      currentQuestion: 3,
+      questionsCompleted: 2,
       correctCount: 0,
-      skips: 1
+      skips: 2
     });
   });
 

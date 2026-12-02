@@ -1,6 +1,6 @@
 import { all, create, type MathNode } from "mathjs";
 import type { z } from "zod";
-import type { Question } from "./schemas";
+import { isUsableSolution, type Question } from "./schemas";
 
 const math = create(all);
 
@@ -14,9 +14,8 @@ function withoutParentheses(node: MathNode): MathNode {
 }
 
 export function matchesSolution(guess: string | number, solution: Solution, question: QuestionValue) {
+  if (!isUsableSolution(solution) || (typeof guess === "string" && guess.trim() === "")) return false;
   if (solution.type === "number") {
-    // Number("") and Number("   ") are 0, which would award a blank answer.
-    if (typeof guess === "string" && guess.trim() === "") return false;
     return Number(guess) === solution.value;
   }
   if (solution.type === "text") return String(guess).trim().toLowerCase() === solution.value.trim().toLowerCase();

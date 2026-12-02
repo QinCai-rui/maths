@@ -213,10 +213,30 @@ export const QuestionSet = z.object({
     .default({ questionTextSize: 11, answerTextSize: 11, imageHeight: 30, slipHeight: 49.5, cutMargin: 50 })
 });
 
+export function isUsableSolution(solution: z.infer<typeof SolutionItem>): boolean {
+  return solution.type === "number" || solution.value.trim() !== "";
+}
+
+export function canAnswerRoomQuestion(question: z.infer<typeof Question>): boolean {
+  if (!question.requireAllSolutionGroups) return question.solutions.some(isUsableSolution);
+
+  const groups = new Set<number>();
+  const usableGroups = new Set<number>();
+  for (const solution of question.solutions) {
+    const group = solution.group ?? 0;
+    groups.add(group);
+    if (isUsableSolution(solution)) usableGroups.add(group);
+  }
+  return groups.size > 0 && groups.size === usableGroups.size;
+}
+
 export function missingRoomSolutionError(questions: readonly z.infer<typeof Question>[]): string | null {
-  const index = questions.findIndex(({ solutions }) => solutions.length === 0);
+  const index = questions.findIndex((question) => !canAnswerRoomQuestion(question));
   if (index === -1) return null;
-  return `Question ${index + 1} has no solutions. Add at least one answer before creating an online room.`;
+  if (questions[index].solutions.length === 0) {
+    return `Question ${index + 1} has no solutions. Add at least one answer before creating an online room.`;
+  }
+  return `Question ${index + 1} needs a nonblank answer in every required part before creating an online room.`;
 }
 
 export type RoomState = "lobby" | "started" | "finished";
