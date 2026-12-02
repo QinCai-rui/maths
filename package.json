@@ -69,7 +69,8 @@
     "zod": "^4.6.7"
   },
   "overrides": {
-    "@xmldom/xmldom": "0.9.12"
+    "@xmldom/xmldom": "0.9.12",
+    "ws": "8.23.0"
   },
   "imports": {
     "#lib": "./src/lib/index.js",
