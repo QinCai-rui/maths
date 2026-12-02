@@ -21,6 +21,8 @@ import {
   type Room,
   type LogEntry,
   type SolutionType,
+  canAnswerRoomQuestion,
+  isUsableSolution,
   missingRoomSolutionError,
   RoomName,
   Question
@@ -566,7 +568,7 @@ export const createWSServer = (base: ServerInstance) => {
 
       const currentQuestion = room.questions[expectedQuestion - 1];
       // A legacy room may contain a question that cannot be marked at all.
-      if (!currentQuestion || (!currentQuestion.skippable && currentQuestion.solutions.length > 0)) return;
+      if (!currentQuestion || (!currentQuestion.skippable && canAnswerRoomQuestion(currentQuestion))) return;
 
       const player = socket.data;
       const skippedAt = Date.now();
@@ -885,9 +887,11 @@ function envInteger(name: string, fallback: number, minimum: number, maximum: nu
 }
 
 function answerGroups(question: z.infer<typeof Question>): SolutionType[][] {
-  if (!question.requireAllSolutionGroups) return [[...new Set(question.solutions.map((solution) => solution.type))]];
+  if (!canAnswerRoomQuestion(question)) return [];
+  const usableSolutions = question.solutions.filter(isUsableSolution);
+  if (!question.requireAllSolutionGroups) return [[...new Set(usableSolutions.map((solution) => solution.type))]];
   const groups = new Map<number, SolutionType[]>();
-  for (const solution of question.solutions) {
+  for (const solution of usableSolutions) {
     const group = solution.group ?? 0;
     groups.set(group, [...new Set([...(groups.get(group) || []), solution.type])]);
   }

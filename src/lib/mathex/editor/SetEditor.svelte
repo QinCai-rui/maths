@@ -2782,7 +2782,7 @@
     <p class="mx-modal-text">All {questions.length} questions have text and valid answers.</p>
   {:else if allIssues.length}
     <p class="mx-modal-text">
-      Red items block export. Amber items are warnings. Questions with no solutions also block online room creation.
+      Red items block export. Amber items are warnings. Online rooms need a nonblank answer in every required part.
     </p>
     <div class="mx-check-list">
       {#each allIssues as entry (entry.id)}

@@ -28,6 +28,14 @@ describe("numeric answers", () => {
   });
 });
 
+describe("blank answer keys", () => {
+  test.each(["text", "expression"] as const)("rejects blank %s answers", (type) => {
+    const q = question({ solutions: [{ type, value: "   ", group: 0 }], allowEquivalent: false });
+    expect(checkSolution("", q)).toBe(false);
+    expect(checkSolution("   ", q)).toBe(false);
+  });
+});
+
 describe("expression answers", () => {
   const solution = [{ type: "expression" as const, value: "2*x", group: 0 }];
 
